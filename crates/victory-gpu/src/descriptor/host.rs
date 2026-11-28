@@ -5148,6 +5148,52 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
+/// The whole-texture shader view of a depth texture the host made typeless
+/// (`resource::DEPTH_FORMATS`), in its depth plane's shader format; `None`
+/// for any other texture.
+fn typeless_depth_srv(texture: &ID3D12Resource) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    // Typeless depth families and the format their depth plane is read in.
+    let format = match d.Format.0 {
+        19 => 21, // R32G8X24_TYPELESS: R32_FLOAT_X8X24_TYPELESS
+        39 => 41, // R32_TYPELESS: R32_FLOAT
+        44 => 46, // R24G8_TYPELESS: R24_UNORM_X8_TYPELESS
+        53 => 56, // R16_TYPELESS: R16_UNORM
+        _ => return None,
+    };
+    if d.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0 {
+        return None;
+    }
+    let arrays = u32::from(d.DepthOrArraySize);
+    let ms = d.SampleDesc.Count > 1;
+    let mut v = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT(format),
+        Shader4ComponentMapping: 5768,
+        ..Default::default()
+    };
+    match (d.Dimension, ms, arrays > 1) {
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, false, false) => {
+            v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            v.Anonymous.Texture2D = D3D12_TEX2D_SRV { MipLevels: u32::MAX, ..Default::default() };
+        }
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, false, true) => {
+            v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            v.Anonymous.Texture2DArray =
+                D3D12_TEX2D_ARRAY_SRV { MipLevels: u32::MAX, ArraySize: arrays, ..Default::default() };
+        }
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, true, false) => {
+            v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+        }
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, true, true) => {
+            v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+            v.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_SRV { FirstArraySlice: 0, ArraySize: arrays };
+        }
+        _ => return None,
+    }
+    Some(v)
+}
+
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
@@ -5354,6 +5400,16 @@ fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
+                // A view with no description, or in no format, of a depth
+                // texture the host made typeless (it is read by shaders):
+                // D3D12 takes none on a typeless texture, and the slot was
+                // left null. One in the depth plane's shader format, over
+                // the whole texture (after Marvisak/VIctory #1406).
+                if desc.as_ref().is_none_or(|d| d.Format == DXGI_FORMAT_UNKNOWN)
+                    && let Some(whole) = typeless_depth_srv(texture)
+                {
+                    desc = Some(whole);
+                }
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
