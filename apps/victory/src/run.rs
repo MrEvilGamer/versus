@@ -140,6 +140,33 @@ pub fn run(
     // `VICTORY_DPI_AWARE=1`: before any window or monitor is asked about.
     victory_hle::modules::lifecycle::dpi_aware();
     let cfg = victory_core::Config::load()?;
+    // Initialize Microsoft GDK header index and Lattice-style structured diagnostics.
+    let gdk_idx = victory_core::gdk_headers::GdkHeaderIndex::global();
+    if let Some(root) = gdk_idx.gdk_root() {
+        println!(
+            "GDK headers    {} ({} tables, {} COM methods, {} HRESULTs)",
+            root.display(),
+            gdk_idx.table_count(),
+            gdk_idx.method_count(),
+            gdk_idx.hresult_count()
+        );
+    }
+    let title_name = exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("title.exe");
+    let log_dir = cfg.cache_dir.join("logs");
+    let log_mode = std::env::var("VICTORY_LOG_MODE")
+        .ok()
+        .and_then(|s| victory_core::diag::LogMode::parse(&s))
+        .unwrap_or(victory_core::diag::LogMode::Summary);
+    let _ = victory_core::diag::init_session(victory_core::diag::DiagSessionConfig {
+        log_dir,
+        title_name: title_name.to_owned(),
+        mode: log_mode,
+        console_enabled: false,
+    });
+    victory_core::diag::install_ctrl_c_handler();
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
