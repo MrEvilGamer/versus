@@ -1,9 +1,10 @@
-# foxhound
+# Versus
 
-foxhound is a compatibility layer that runs Xbox Series (GDK) executables on Windows PCs. It is a fork of an
-open-source layer (see *Credits*). It does not emulate the console's processor: an x64 executable runs on the PC's
-processor, and the layer stands in for the console platform around it:
+**Versus** (`MrEvilGamer/versus`) is an independent, performance-focused compatibility layer for running Xbox Series (GDK) executables natively on Windows PCs. Built on top of open-source VIctory/Foxhound foundations (see *Credits*), Versus includes:
 
+- **1-Click Zero-Config Launcher ([`Play_GTA_VI.bat`](Play_GTA_VI.bat))**: Auto-builds with Fat-LTO + native CPU instructions if needed, auto-detects Streamline DLLs & title profiles, and gives 8 GB / 12+ GB / Frame Gen / Native presets out of the box.
+- **GDK `261000` Header Index & Structured Diagnostics**: Live COM slot resolution against installed Microsoft GDK headers and frame-time/device-removal diagnostics in `victory-core`.
+- **8 GB & 12+ GB GPU Optimizations**: Lock-free write-watch journal reads, scoped copy refreshes, texture block repacking, small buffer pooling, indirect batching mode 4, and Fat-LTO native builds.
 - **Loader**: maps the executable and its DLLs, binds their imports to the layer's own implementations, and runs the
   few instructions of the console's processor (Zen 2) that a PC's processor may lack.
 - **Graphics**: implements the console's Direct3D 12 variant on the PC's Direct3D 12, and translates the console GPU's
@@ -14,18 +15,10 @@ processor, and the layer stands in for the console platform around it:
 - **Audio and input**: the console's audio decoding and output, and its gamepad API on XInput, HID pads or keyboard
   and mouse.
 
-Status: the layer has been developed and tested against one program so far, on NVIDIA RTX cards first. Much of the
-platform is implemented only as far as that program uses it. What the layer needs to know about one program (where
-its patches go, which of its shaders play which role, the tables its texture format needs) lives in a **title
-profile** kept outside this repository (see *Title profiles*). Without one the layer still runs, with less: the
-launcher greys the choices that need one, Play names them before it starts, and the log lists what is off.
-Measurements and known faults: [docs/status.md](docs/status.md).
-
-> **This repository contains no game files, code or assets**, and none are distributed with its releases. The layer
-> runs only files you already have the right to use. foxhound is not affiliated with or endorsed by Microsoft/Xbox,
+> **This repository contains no game files, code or assets**, and none are distributed with its releases. Versus
+> runs only files you already have the right to use. Versus is not affiliated with or endorsed by Microsoft/Xbox,
 > NVIDIA, AMD or any game's developer or publisher. Official downloads come only from this repository's
-> [Releases](https://github.com/readmet3xt-lab/foxhound/releases); bundles elsewhere that include game files are
-> not ours. See [What is and is not here](#what-is-and-is-not-here) and [docs/asset-policy.md](docs/asset-policy.md).
+> [Releases](https://github.com/MrEvilGamer/versus/releases). See [What is and is not here](#what-is-and-is-not-here) and [docs/asset-policy.md](docs/asset-policy.md).
 
 ## What you need
 
