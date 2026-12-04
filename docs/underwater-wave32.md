@@ -24,12 +24,34 @@ it fits the host's wave (`emit_program`), which keeps those locations for
 from trustno1-coder/VIctory-NVIDIA#101. `VICTORY_WAVE_WIDE=0` still turns it
 off.
 
-Since 0.8.3 the digests are not in the code: the title profile's
-`wave_wide_refused` role names the programs (`VICTORY_WAVE_WIDE_REFUSED=0`
-refuses them). Without a profile they are refused, and a warning counts them;
-`VICTORY_WAVE_WIDE_GENERIC=1` tries the wave-wide form on every stuck wave64
-compute program instead (off: it has not been tested for lost devices beyond the
-profile's programs). Both are translation changes.
+## Applying the fix to a title profile
+
+The four volumetric compute programs have 64 threads per group. A profile
+maintainer can enable the existing wave32 translation for each one by adding a
+`[[shader]]` entry with `role = "scene_kernel_64"` and its 32-hex-digit
+container `digest`. The 16-hex-digit shader hash printed by the run identifies
+a different field. The four historical container digests are listed together
+in the [original translator change](https://github.com/MrEvilGamer/versus/commit/7c535276b136b3bf4542cebdf208c78747732fee)
+beside the comments for the tiled and submerged programs.
+
+Use `victory title-profile status <executable>` with the launcher's environment
+to locate the selected profile. Back it up, add any missing entries and restart
+the game. Leave `VICTORY_WAVE_WIDE` unset so the translator uses the profile's
+per-program selection. The profile translation key changes automatically.
+
+## RT-off whiteout on an RTX 4060 Ti
+
+With the previous profile all four programs failed wave32 translation. With
+the four entries present all four compiled, and the player confirmed the
+underwater whiteout cleared with the BVH builder disabled.
+
+To check a profile change offline, set `VICTORY_TITLE_EXE` to the game
+executable, `VICTORY_TITLE_PROFILE_DIR` to the profile folder and
+`VICTORY_HOST_MAX_WAVE=32`. Run
+`victory translate <kernels> --list --pipelines --validate --jobs 1` on the
+four original containers with each profile. Check the counts for compute DXIL
+emission, validation and pipeline creation. In game, repeat the dive with
+the same lighting settings.
 
 ## Verification (contributor, RTX 4090)
 
