@@ -11901,6 +11901,11 @@ impl Host {
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
+        // A small one is placed in a block (`VICTORY_SMALL_BUFFER_POOL`, after
+        // ProjectLeonida/mandy 0a2c75d84, NotRexed).
+        if let Some(placed) = crate::pool::small::buffer(&self.device, crate::pool::small::UPLOAD, size) {
+            return Some(placed);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
@@ -13950,6 +13955,11 @@ impl Host {
     pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
+        // A small one is placed in a block (`VICTORY_SMALL_BUFFER_POOL`, after
+        // ProjectLeonida/mandy 0a2c75d84, NotRexed).
+        if let Some(placed) = crate::pool::small::buffer(&self.device, crate::pool::small::SHARED, size) {
+            return Some(placed);
+        }
         // Placed in a pooled heap (`VICTORY_BUFFER_POOL=1`).
         if let Some(made) = crate::pooled::alloc_pooled_shared(self, size) {
             return Some(made);
