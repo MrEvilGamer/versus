@@ -60,3 +60,17 @@ pipelines (two on pre.4). In the game the fixed build recorded the submerged
 dispatch and its temporal follow-up; its transmission outputs and the lit HDR
 target held lighting, exposure stayed finite, and bloom ran without flooding
 the frame. Shader tests: 289 passed, 4 ignored.
+
+## Visibility, opaque tiling and heap relocation
+
+The same profile also lacked entries for three other compute passes. Visibility
+and opaque tile generation use `scene_kernel_64`. Heap relocation uses
+`wave_wide`. Copy the three entries under **Follow-up profile fixes** in
+[PR #8](https://github.com/MrEvilGamer/versus/pull/8) into the active external
+profile and restart the game. Updating the checkout alone leaves an existing
+external profile as it was.
+
+With those entries, all three shaders passed DXIL validation and created D3D12
+pipelines. The installed runtime compiled them alongside the four water shaders.
+In-game effects of the three additional passes still need verification. Meshlet
+triangle collection still fails wave32 translation.
