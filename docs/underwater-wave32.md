@@ -30,9 +30,8 @@ The four volumetric compute programs have 64 threads per group. A profile
 maintainer can enable the existing wave32 translation for each one by adding a
 `[[shader]]` entry with `role = "scene_kernel_64"` and its 32-hex-digit
 container `digest`. The 16-hex-digit shader hash printed by the run identifies
-a different field. The four historical container digests are listed together
-in the [original translator change](https://github.com/MrEvilGamer/versus/commit/7c535276b136b3bf4542cebdf208c78747732fee)
-beside the comments for the tiled and submerged programs.
+a different field. The [tested profile entries](https://github.com/MrEvilGamer/versus/pull/8)
+are in the pull request description.
 
 Use `victory title-profile status <executable>` with the launcher's environment
 to locate the selected profile. Back it up, add any missing entries and restart
