@@ -147,6 +147,8 @@ A role names what the engine does with a shader, never what the title calls it. 
 | `water.*` | hash | `water.leave_out`: does not run it with `VICTORY_WATER_LEAVE_OUT=1` (the launcher's water setting "nopatches"); other `water.` roles are accepted and read by nothing in this version |
 | `pass.*` | hash | counts it in the culling census under that number (`pass.0` to `pass.8`) |
 | `scene_kernel_64` | digest | gives programs of groups of 64 the wave-wide form on a 32-lane host |
+| `independent_lds_reservation` | digest | uses a local atomic reservation per host wave for an audited 1024-thread program with independent LDS phases and unordered output slots |
+| `no_bvh_trace` | digest | applies a guarded code patch selecting the program's native no-trace branch when the BVH builder is off |
 | `wave_wide` | digest | gives programs of groups of 128 the wave-wide form on a 32-lane host |
 | `wave_wide_refused` | digest | gives the wave-wide form to programs otherwise refused (`VICTORY_WAVE_WIDE_REFUSED`) |
 | `meet_lowering` | digest | lets the halves of a two-wave group meet per console wave where not every thread arrives (`VICTORY_MEET_LOWERING`) |
@@ -157,7 +159,7 @@ A role names what the engine does with a shader, never what the title calls it. 
 | `early_pipeline` | hash | accepted, and read by nothing in this version |
 | `cull_census` | hash | accepted, and read by nothing in this version |
 
-Translator roles: `scene_kernel_64`, `wave_wide`, `wave_wide_refused`, `meet_lowering`, `tile_list_append`, `tiled_light_writers`, `tile_list_local_plain`, `shadow_rays`, `lds_unbounded`.
+Translator roles: `scene_kernel_64`, `independent_lds_reservation`, `no_bvh_trace`, `wave_wide`, `wave_wide_refused`, `meet_lowering`, `tile_list_append`, `tiled_light_writers`, `tile_list_local_plain`, `shadow_rays`, `lds_unbounded`.
 
 The translator roles and the code patches decide how shaders are translated. The profile's translation key (a digest of those alone, with the format number) is part of the shader cache's key, so a profile that changes a translation translates anew, and one that changes only other roles does not. The run and the shader commands (`victory shaders`, `victory warm`) read the same profile in the same way. The run logs the shaders per role it read (`title profile: shaders per role`).
 

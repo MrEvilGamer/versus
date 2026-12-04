@@ -33,6 +33,8 @@ pub const ROLES: &[&str] = &[
     "bake_geometry",
     "interface_composite",
     "scene_kernel_64",
+    "independent_lds_reservation",
+    "no_bvh_trace",
     "wave_wide",
     "wave_wide_refused",
     "meet_lowering",
@@ -55,12 +57,12 @@ pub const ROLES: &[&str] = &[
 /// The roles that decide how a shader is translated: they, and the code
 /// patches, make the profile's [`Profile::translation_key`].
 pub const TRANSLATOR_ROLES: &[&str] =
-    &["scene_kernel_64", "wave_wide", "wave_wide_refused", "meet_lowering", "tile_list_append", "tiled_light_writers", "tile_list_local_plain", "shadow_rays", "lds_unbounded"];
+    &["scene_kernel_64", "independent_lds_reservation", "no_bvh_trace", "wave_wide", "wave_wide_refused", "meet_lowering", "tile_list_append", "tiled_light_writers", "tile_list_local_plain", "shadow_rays", "lds_unbounded"];
 
 /// The roles the translator matches by container digest only (it has no
 /// other identity at hand).
 const DIGEST_ROLES: &[&str] =
-    &["scene_kernel_64", "wave_wide", "wave_wide_refused", "meet_lowering", "tile_list_append", "tiled_light_writers", "tile_list_local_plain"];
+    &["scene_kernel_64", "independent_lds_reservation", "no_bvh_trace", "wave_wide", "wave_wide_refused", "meet_lowering", "tile_list_append", "tiled_light_writers", "tile_list_local_plain"];
 
 /// The roles matched by a shader's name only (with the `ambient.` family).
 const NAME_ROLES: &[&str] = &["shadow_rays", "rt_resolve", "probe_ray_activation"];

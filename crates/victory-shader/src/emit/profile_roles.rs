@@ -7,6 +7,10 @@ use victory_profile::{CodePatch, ShaderId};
 
 /// Programs of groups of 64 that take the wave-wide form on a 32-lane host.
 pub(super) const SCENE_KERNEL_64: &str = "scene_kernel_64";
+/// Programs with independently ordered LDS phases and unordered output allocation.
+pub(super) const INDEPENDENT_LDS_RESERVATION: &str = "independent_lds_reservation";
+/// A verified branch to the native no-trace path when no BVH is built.
+pub(super) const NO_BVH_TRACE: &str = "no_bvh_trace";
 /// Programs of groups of 128 that take the wave-wide form on a 32-lane host.
 pub(super) const WAVE_WIDE: &str = "wave_wide";
 /// Programs refused otherwise that take the wave-wide form (`VICTORY_WAVE_WIDE_REFUSED`).

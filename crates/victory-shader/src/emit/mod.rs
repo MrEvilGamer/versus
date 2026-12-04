@@ -724,6 +724,25 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     )
 }
 
+/// Apply the same guarded title-profile patches for the runtime and offline validation.
+/// A no-BVH patch selects a shader's existing no-trace path when no structures are built.
+pub fn apply_profile_code_patches(digest: &[u8; 16], native: &mut NativeProgram) {
+    if native.stage == HwStage::Cs && !lower::intersect::structures_built() {
+        profile_roles::patch(digest, profile_roles::NO_BVH_TRACE, &mut native.code);
+    }
+    if lower::host_max_wave() == 32 && native.stage == HwStage::Cs && native.wave64 {
+        for (role, on) in [
+            (profile_roles::TILE_LIST_APPEND, water_tile_append::on()),
+            (profile_roles::TILE_LIST_LOCAL_PLAIN, water_tile_append::local_plain()),
+            (profile_roles::TILED_LIGHT_WRITERS, water_light_writers::on()),
+        ] {
+            if on {
+                profile_roles::patch(digest, role, &mut native.code);
+            }
+        }
+    }
+}
+
 fn prepare(container: &[u8]) -> Result<Prepared<'_>, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -742,19 +761,7 @@ fn prepare(container: &[u8]) -> Result<Prepared<'_>, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
-    // Patches of a program's code the run's title profile gives (`profile_roles`): on hosts of
-    // 32-lane waves, for wave64 compute programs, each role behind its switch.
-    if lower::host_max_wave() == 32 && native.stage == HwStage::Cs && native.wave64 {
-        for (role, on) in [
-            (profile_roles::TILE_LIST_APPEND, water_tile_append::on()),
-            (profile_roles::TILE_LIST_LOCAL_PLAIN, water_tile_append::local_plain()),
-            (profile_roles::TILED_LIGHT_WRITERS, water_light_writers::on()),
-        ] {
-            if on {
-                profile_roles::patch(&c.digest, role, &mut native.code);
-            }
-        }
-    }
+    apply_profile_code_patches(&c.digest, &mut native);
     let p = crate::spill::build(&native)?;
     // Step P0 of hardware ray tracing: what the programs that trace rays hold (logging only).
     trace_census::note(&p, &c.digest);
@@ -956,7 +963,7 @@ pub fn emit(
         // (approximate: a tile-wide result becomes two half-tile ones);
         // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
         let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
-        let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
+        let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st, false) {
             Ok(()) => true,
             Err((offset, what)) => {
                 if why {
@@ -965,6 +972,20 @@ pub fn emit(
                 false
             }
         };
+        // With a full LDS allocation there is no room to exchange the two halves' ballots.
+        // This role certifies that LDS writes are disjoint, atomic or single-threaded between
+        // group barriers, and the order of the allocated output slots is immaterial.
+        if local_on && !exact_only && group_sync() == 2
+            && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads == [1024, 1, 1] && cs.lds_bytes() == 32768)
+            && profile_roles::plays(&c.digest, profile_roles::INDEPENDENT_LDS_RESERVATION)
+            && lower::wave_local(p, st, true).is_ok()
+        {
+            let local = lower::with_independent_lds(|| emit_program(c, native, p, st, io, res));
+            report("independent LDS reservation", &local);
+            if done(&local) {
+                return local.map(|(shader, _)| shader);
+            }
+        }
         // The program in two other forms: without its early-outs, and
         // without any branch that only skips code no lane is left for.
         let form = |label: &str, p: Option<ir::Program>| {

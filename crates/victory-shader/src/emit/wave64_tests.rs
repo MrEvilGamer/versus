@@ -976,7 +976,7 @@ fn lds_loop(threads: u32, then: &[u32]) -> NativeProgram {
     ]);
     let mut native = native_of(&words, true, threads);
     if let StageIo::Cs(cs) = &mut native.io {
-        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+        cs.rsrc2 |= (threads * 4).div_ceil(512) << 15; // one LDS dword per thread
     }
     native
 }
@@ -1022,12 +1022,17 @@ fn host_loop_retry_keeps_the_blocks_that_need_guest_wave_widening() {
     assert_eq!(widened.expect("guest wave-wide retry").1, Some(32));
 }
 
-/// Two console waves in a group of 128 threads, each run as two host waves
-/// of 32. The two waves go round 4 and 8 times and need to meet per console
-/// wave: a group barrier would wait for the threads of the wave that left.
+/// Guest waves run different numbers of iterations within one group. Each pair of
+/// host waves must synchronize independently, even after other pairs have exited.
 #[test]
 fn console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own() {
-    let native = lds_loop(128, &[]);
+    for threads in [128, 512] {
+        compare_paired_wave_loop(threads);
+    }
+}
+
+fn compare_paired_wave_loop(threads: u32) {
+    let native = lds_loop(threads, &[]);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let back = (0..p.blocks.len())
         .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz"))
@@ -1051,12 +1056,12 @@ fn console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own() {
     }
     // the console: each wave's lanes in step, writes before reads
     let console = |s0: u32| {
-        let mut out = [0u32; 128];
-        let mut lds = [0u32; 128];
-        for w in 0..2u32 {
+        let mut out = vec![0u32; threads as usize];
+        let mut lds = vec![0u32; threads as usize];
+        for w in 0..threads / 64 {
             let lanes = 64 * w..64 * w + 64;
             let mut sum: Vec<u32> = lanes.clone().map(|t| s0.wrapping_add(t)).collect();
-            for round in 0..8 {
+            for round in 0..threads.div_ceil(16) {
                 let on: Vec<u32> = lanes.clone().filter(|t| round < (t >> 4) + 1).collect();
                 if on.is_empty() {
                     break;
@@ -1101,16 +1106,16 @@ fn console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own() {
                 &pso,
                 &Dispatch {
                     roots: vec![(0, Root::Constants(ud))],
-                    views: &[View::RawUav(128)],
+                    views: &[View::RawUav(threads)],
                     samplers: &[],
                     groups: [1, 1, 1],
                 },
             )
             .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
         let want = console(s0);
-        assert_eq!(&out[0][..128], &want[..], "s0 = {s0:#x}");
+        assert_eq!(&out[0][..threads as usize], &want[..], "{threads} threads, s0 = {s0:#x}");
     }
-    eprintln!("ran on the hardware device: both console waves' loops, as the console runs them");
+    eprintln!("verified {threads} threads against the guest wave loop on the hardware device");
 }
 
 /// Which LDS accesses need the host waves of their console wave to meet
@@ -1247,4 +1252,67 @@ fn the_report_names_what_takes_the_console_wave_size() {
     ];
     assert!(reasons(&plain, false).is_empty());
     assert!(reasons(&plain, true).is_empty());
+}
+
+/// A group initializes an LDS counter, then its waves append active thread IDs to a UAV.
+/// Returning every ID once is the contract; waves can reserve their ranges in any order.
+#[test]
+fn independent_lds_reservations_pack_active_threads_without_scratch() {
+    let mut native = native_of(&[
+        0x7e02_0280,                          // address and initial counter value = 0
+        0x7da4_0080,                          // v_cmpx_eq_u32 exec, 0, v0
+        0xd834_0000, 0x0000_0101,             // ds_write_b32 v1, v1
+        0xbefe_04c1,                          // s_mov_b64 exec, -1
+        0xbf8a_0000,                          // s_barrier
+        0x7d88_0000,                          // v_cmp_gt_u32 vcc, s0, v0 (active thread IDs)
+        0x878c_7e6a,                          // s_and_b64 s[12:13], vcc, exec
+        0xd765_0002, 0x0001_000c,             // v_mbcnt_lo v2, s12, 0
+        0xd766_0002, 0x0002_040d,             // v_mbcnt_hi v2, s13, v2 (exclusive prefix)
+        0xbe90_147e,                          // s_ff1_i32_b64 s16, exec
+        0xd765_0004, 0x0001_00c1,             // v_mbcnt_lo v4, -1, 0
+        0xd766_0004, 0x0002_08c1,             // v_mbcnt_hi v4, -1, v4 (lane index)
+        0x7d24_0810,                          // v_cmpx_eq_i32 exec, s16, v4 (first lane)
+        0xbe8e_100c,                          // s_bcnt1_i32_b64 s14, s[12:13]
+        0x7e08_020e,                          // v_mov_b32 v4, s14
+        0xd880_0000, 0x0300_0401,             // ds_add_rtn_u32 v3, v1, v4
+        0xbefe_04c1,                          // restore all lanes
+        0x7e1c_0503,                          // v_readfirstlane_b32 s14, v3
+        0x4a04_040e,                          // v_add_nc_u32 v2, s14, v2 (slot)
+        0x3404_0482,                          // scale slot to a byte offset
+        0x4a0a_0081,                          // v_add_nc_u32 v5, 1, v0 (zero is unwritten)
+        0xbefe_040c,                          // s_mov_b64 exec, s[12:13]
+        0xe070_1000, 0x8002_0502,             // store thread ID + 1 to its slot
+    ], true, 1024);
+    let StageIo::Cs(ref mut cs) = native.io else { unreachable!() };
+    cs.rsrc2 |= 64 << 15;
+    let p = ir::build(&native.code, true, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    assert!(lower::wave_local(&p, &st, false).is_err());
+    lower::wave_local(&p, &st, true).expect("first-lane allocation");
+    let shader = lower::with_independent_lds(|| lowered(&native, &p, &HashSet::new())).unwrap();
+    if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        validator.validate(&mut shader.dxil.clone()).expect("valid DXIL");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let (root, pso) = host.compute_pipeline(&shader).unwrap();
+    for active in [0u32, 1, 31, 32, 33, 63, 64, 65, 509, 1024] {
+        let mut ud = vec![0; shader.user_data_dwords() as usize];
+        for u in &shader.user_data {
+            if u.root == RootType::Constants && u.dword == 0 {
+                ud[u.index as usize] = active;
+            }
+        }
+        let mut out = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(ud))],
+            views: &[View::RawUav(1025)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        }).unwrap();
+        let (packed, tail) = out[0].split_at_mut(active as usize);
+        packed.sort_unstable();
+        assert!(packed.iter().copied().eq(1..=active), "slots for {active} threads");
+        assert!(tail.iter().all(|&v| v == 0), "overrun for {active} threads");
+    }
+    eprintln!("verified ten allocation counts on the hardware device");
 }

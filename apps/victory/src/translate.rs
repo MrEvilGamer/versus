@@ -575,7 +575,8 @@ fn translate(
 }
 
 fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
-    for p in programs {
+    for mut p in programs {
+        emit::apply_profile_code_patches(&container.digest, &mut p);
         t.programs += 1;
         match victory_shader::spill::build(&p) {
             Ok(program) => {

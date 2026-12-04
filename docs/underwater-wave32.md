@@ -72,5 +72,18 @@ external profile as it was.
 
 With those entries, all three shaders passed DXIL validation and created D3D12
 pipelines. The installed runtime compiled them alongside the four water shaders.
-In-game effects of the three additional passes still need verification. Meshlet
-triangle collection still fails wave32 translation.
+In-game effects of the three additional passes still need verification.
+
+## Follow-up compute shader verification
+
+The external profile uses `independent_lds_reservation` for programs that can
+reserve output slots independently on each host wave. For programs with a
+native no-trace branch, `no_bvh_trace` selects that branch when the BVH
+builder is off. See the [title profile format](title-profile-format.md) for
+the role and code-patch fields.
+
+With the updated runtime and external profile, all 33 shaders in the repair
+set emitted DXIL, passed validation and created D3D12 compute pipelines on
+a wave32 host with the BVH builder off. With the builder on, the four last
+repaired variants emitted the same DXIL as before. The underwater fix was
+also confirmed in game. The other checks measured shader and pipeline creation.
