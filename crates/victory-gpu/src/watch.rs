@@ -4540,6 +4540,14 @@ fn readable_view(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
     };
+    // (A page Windows has in memory that can be shared and read is a view's
+    // or an image's, and is read at the next try either way; of any other the
+    // region says.)
+    if page_ask()
+        && let Some((PAGE_READONLY | PAGE_READWRITE, true)) = page_protection(at)
+    {
+        return true;
+    }
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
@@ -5149,8 +5157,56 @@ pub(crate) fn install() {
     });
 }
 
+/// Whether a fault asks Windows about its one page before it asks about the
+/// region around it (`VICTORY_PAGE_ASK=0`: the region only, as before).
+///
+/// `VirtualQuery` answers for the whole run of pages around an address that
+/// are alike and walks to the end of it to say how long it is, with the
+/// address space held against every change of protection meanwhile; a title
+/// thread whose write faulted on a block another thread had just opened asks
+/// so ([`writable`]). `QueryWorkingSetEx` says what one page is and walks
+/// nothing. mandy measured the question 5.8 -> 1.2 us and the title's
+/// threads' fault handling 1.25 -> 0.25 ms a frame.
+///
+/// After ProjectLeonida/mandy 8361d0374 (NotRexed), `LEONIDA_PAGE_ASK`,
+/// itself after KyleS98/VIctory-Neo 0fb1e38 (`VICTORY_PAGE_ASK`). Its
+/// counters of the faults' time (diagnostics) are not ported.
+fn page_ask() -> bool {
+    crate::toggled!("VICTORY_PAGE_ASK")
+}
+
+/// What Windows says of the one page `at` lies in, where it has that page in
+/// memory: its protection, and whether it is a page that can be shared (a
+/// view's). `None`: the page is not in memory (never touched, trimmed,
+/// reserved, free), or Windows would not say; the region says then.
+fn page_protection(at: usize) -> Option<(u32, bool)> {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain data, the address asked about in it.
+    let mut info: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+    info.VirtualAddress = at as *mut _;
+    // SAFETY: our own process; one record of that size.
+    let ok = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), std::ptr::from_mut(&mut info).cast(), size_of_val(&info) as u32) } != 0;
+    // SAFETY: every form of the answer is these bits.
+    let flags = unsafe { info.VirtualAttributes.Flags };
+    // Bit 0: the page is in memory; then bits 4 to 14 are its protection and
+    // bit 15 says that it can be shared.
+    (ok && flags & 1 != 0).then(|| (((flags >> 4) & 0x7ff) as u32, flags >> 15 & 1 != 0))
+}
+
 /// Whether `at` is committed read-write memory now.
 fn writable(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+    if page_ask()
+        && let Some((protection, _)) = page_protection(at)
+    {
+        return protection == PAGE_READWRITE;
+    }
+    writable_region(at)
+}
+
+/// [`writable`], by the region `at` lies in.
+fn writable_region(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
     };
@@ -6982,6 +7038,73 @@ mod tests {
         });
         assert_eq!(missed, None);
         drop_views(section, &[one, two], 2 * BLOCK);
+    }
+
+    /// What Windows says of one page is what the region around it says of
+    /// it: a committed page that can be written, one that can only be read
+    /// and one that is only reserved, in private memory and in a view; of a
+    /// page it does not have in memory the region is asked.
+    /// (`VICTORY_PAGE_ASK`; after ProjectLeonida/mandy 8361d0374, its test.)
+    #[test]
+    fn a_fault_asks_about_its_one_page() {
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        let _one = crate::watch::test_books::one_at_a_time();
+        const KERNEL_PAGE: usize = 4096;
+        let protect = |at: usize, to: u32| {
+            let mut old = 0;
+            // SAFETY: a committed page of the test's own.
+            assert_ne!(unsafe { VirtualProtect(at as *const _, KERNEL_PAGE, to, &mut old) }, 0);
+        };
+        // SAFETY: four pages reserved, the first three committed; freed at the end.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 4 * KERNEL_PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        // SAFETY: inside the reservation.
+        assert_ne!(unsafe { VirtualAlloc(p as *const _, 3 * KERNEL_PAGE, MEM_COMMIT, PAGE_READWRITE) } as usize, 0);
+        let (written, read_only, untouched, reserved) = (p, p + KERNEL_PAGE, p + 2 * KERNEL_PAGE, p + 3 * KERNEL_PAGE);
+        // SAFETY: committed pages of ours.
+        unsafe {
+            (written as *mut u8).write(1);
+            (read_only as *mut u8).write(1);
+        }
+        protect(read_only, PAGE_READONLY);
+        assert_eq!(page_protection(written), Some((PAGE_READWRITE, false)));
+        assert_eq!(page_protection(read_only), Some((PAGE_READONLY, false)));
+        // (Committed and never touched: not in memory, unless Windows brought
+        // it in beside its neighbour.)
+        assert!(matches!(page_protection(untouched), None | Some((PAGE_READWRITE, false))));
+        assert_eq!(page_protection(reserved), None);
+        for (at, can) in [(written, true), (read_only, false), (untouched, true), (reserved, false)] {
+            assert_eq!(writable(at), can, "page {}", (at - p) / KERNEL_PAGE);
+            assert_eq!(writable_region(at), can, "page {} by its region", (at - p) / KERNEL_PAGE);
+        }
+        assert!(!readable_view(written), "private memory is no view");
+        // Made writable again, as a fault of another thread opens a block.
+        protect(read_only, PAGE_READWRITE);
+        assert_eq!(page_protection(read_only), Some((PAGE_READWRITE, false)));
+        assert!(writable(read_only));
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+
+        // A view, as title memory is: read-only as a guard leaves it, and open again.
+        let (section, one, two) = two_views(BLOCK);
+        // SAFETY: the views just mapped.
+        unsafe {
+            (one as *mut u8).write(1);
+            assert_eq!((two as *const u8).read(), 1);
+        }
+        assert_eq!(page_protection(one), Some((PAGE_READWRITE, true)));
+        assert!(writable(one) && readable_view(one));
+        // (A page of the view nothing touched.)
+        assert!(matches!(page_protection(one + KERNEL_PAGE), None | Some((PAGE_READWRITE, true))));
+        assert!(writable(one + KERNEL_PAGE) && readable_view(one + KERNEL_PAGE));
+        protect(one, PAGE_READONLY);
+        assert_eq!(page_protection(one), Some((PAGE_READONLY, true)));
+        assert!(!writable(one) && !writable_region(one) && readable_view(one));
+        assert!(writable(two), "the other view of the page is as it was");
+        protect(one, PAGE_READWRITE);
+        assert_eq!(page_protection(one), Some((PAGE_READWRITE, true)));
+        assert!(writable(one));
+        drop_views(section, &[one, two], BLOCK);
     }
 }
 
