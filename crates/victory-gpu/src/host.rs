@@ -847,6 +847,9 @@ pub(crate) fn trail(what: impl FnOnce() -> String) {
 static SUBMITTING: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 fn submitting(phase: u64, lists: usize) {
+    if phase == 1 {
+        crate::watch::submitting_thread();
+    }
     SUBMITTING[1].store(lists as u64, Ordering::Relaxed);
     SUBMITTING[2].store(now_us(), Ordering::Relaxed);
     SUBMITTING[0].store(phase, Ordering::Relaxed);
@@ -10291,6 +10294,11 @@ static SEND_SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atom
 /// those known to copy nothing, and those done on several threads.
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// With `VICTORY_REFRESH_TOP=1`, since the last frame-rate line: nanoseconds of copies' refreshes (all
+/// threads) and their count, of the checks that a copy has nothing new (all threads) and their count, of
+/// the write watch asked ahead (the submitting thread), and of the flushes from start to end.
+static FLUSH_SPLIT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its
 /// flight noted in the line, what settled meanwhile and the landed lists
@@ -10358,6 +10366,22 @@ impl Split {
 /// to the first number; refreshes and copies are inside the lists' steps),
 /// and its time after each sending.
 fn submit_split_line(frames: f64) {
+    if crate::shadow::refresh_top() {
+        let s: [f64; 6] = std::array::from_fn(|i| FLUSH_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        tracing::info!(
+            "refresh flushes per frame (VICTORY_REFRESH_TOP): {:.1} ms from start to end; {:.0} checks that a copy has nothing new, \
+             {:.2} ms (all threads, {:.2} us each); {:.0} copies refreshed, {:.2} ms (all threads, {:.1} us each); the write watch \
+             asked ahead {:.2} ms",
+            s[5] / 1e6,
+            s[3],
+            s[2] / 1e6,
+            s[2] / s[3].max(1.0) / 1e3,
+            s[1],
+            s[0] / 1e6,
+            s[0] / s[1].max(1.0) / 1e3,
+            s[4] / 1e6,
+        );
+    }
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
@@ -10544,10 +10568,16 @@ fn journal_short() -> bool {
 
 /// [`crate::shadow::Shadow::nothing_new_in`] with `j`, or taking the journal for this one check.
 fn nothing_new_with(shadow: &crate::shadow::Shadow, j: Option<&crate::watch::JournalRead>, from: usize, len: usize) -> bool {
-    match j {
+    let timed = crate::shadow::refresh_top().then(std::time::Instant::now);
+    let same = match j {
         Some(j) => shadow.nothing_new_in(j, from, len),
         None => shadow.nothing_new(from, len),
+    };
+    if let Some(t) = timed {
+        FLUSH_SPLIT[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        FLUSH_SPLIT[3].fetch_add(1, Ordering::Relaxed);
     }
+    same
 }
 fn wide_refresh() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -11057,6 +11087,10 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
+        if crate::shadow::refresh_top() {
+            FLUSH_SPLIT[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            FLUSH_SPLIT[1].fetch_add(1, Ordering::Relaxed);
+        }
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
@@ -11169,7 +11203,9 @@ impl Batch {
         let ahead = !crate::watch::kept() && spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
+            let asking = std::time::Instant::now();
             crate::watch::ask_ahead(&ranges);
+            FLUSH_SPLIT[4].fetch_add(asking.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         crate::shadow::wide_chunks(
@@ -11216,6 +11252,7 @@ impl Batch {
         PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        FLUSH_SPLIT[5].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
@@ -11357,6 +11394,7 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         self.flush_all();
         SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        FLUSH_SPLIT[5].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
     }
@@ -11389,7 +11427,9 @@ impl Batch {
                 .filter(|r| r.0.asked_ahead())
                 .map(|r| (r.1, r.2))
                 .collect();
+            let asking = std::time::Instant::now();
             crate::watch::ask_ahead(&ranges);
+            FLUSH_SPLIT[4].fetch_add(asking.elapsed().as_nanos() as u64, Ordering::Relaxed);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if wide_refresh() && self.refreshes.len() >= 4 {
@@ -12148,6 +12188,9 @@ impl Meter {
         );
         crate::indirect::merge::line(frames);
         crate::shadow::exact_line(frames);
+        crate::shadow::refresh_top_line(frames);
+        crate::watch::watch_split_line(frames);
+        crate::watch::guards_top_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);

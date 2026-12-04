@@ -6172,10 +6172,14 @@ impl Shadow {
         // (Which way the range was refreshed, for [`REFRESH_PATHS`].)
         let tally = |path: usize, copied: usize| {
             let p = &REFRESH_PATHS[path];
+            let us = began.elapsed().as_micros() as u64;
             p[0].fetch_add(1, Ordering::Relaxed);
             p[1].fetch_add((to - from) as u64, Ordering::Relaxed);
             p[2].fetch_add(copied as u64, Ordering::Relaxed);
-            p[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            p[3].fetch_add(us, Ordering::Relaxed);
+            if refresh_top() {
+                note_refresh_top(self, path, (to - from) as u64, copied as u64, us);
+            }
             copied
         };
         thread_local! {
@@ -8948,6 +8952,81 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// Copies of single views' bytes made since the start.
 pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the refreshes are counted per copy (`VICTORY_REFRESH_TOP=1`, a diagnostic): which
+/// title buffers the frame line's "copies" go to.
+pub(crate) fn refresh_top() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_REFRESH_TOP").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Per copy (by its start), since the last line: its length, whether it is in place, its watch
+/// state; and per way of refreshing ([`REFRESH_PATHS`]) the refreshes, bytes looked at, bytes
+/// copied, microseconds.
+type Top = std::collections::HashMap<u64, (u64, bool, u8, [[u64; 4]; 3])>;
+static TOP: Mutex<Option<Top>> = Mutex::new(None);
+
+fn note_refresh_top(shadow: &Shadow, path: usize, looked: u64, copied: u64, us: u64) {
+    let mut top = TOP.lock().unwrap_or_else(|e| e.into_inner());
+    let e = top.get_or_insert_with(Default::default).entry(shadow.start).or_insert((
+        shadow.len,
+        shadow.in_place(),
+        shadow.watched.load(Ordering::Relaxed),
+        [[0; 4]; 3],
+    ));
+    e.2 = shadow.watched.load(Ordering::Relaxed);
+    let p = &mut e.3[path];
+    p[0] += 1;
+    p[1] += looked;
+    p[2] += copied;
+    p[3] += us;
+}
+
+/// With the frame line (`VICTORY_REFRESH_TOP=1`): the copies whose refreshes took longest, per
+/// frame over `frames`.
+pub(crate) fn refresh_top_line(frames: f64) {
+    if !refresh_top() {
+        return;
+    }
+    let Some(top) = TOP.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let frames = frames.max(1.0);
+    let mb = |b: u64| b as f64 / frames / 1048576.0;
+    let mut rows: Vec<_> = top.into_iter().collect();
+    let cost = |r: &(u64, (u64, bool, u8, [[u64; 4]; 3]))| r.1.3.iter().map(|p| p[3]).sum::<u64>();
+    rows.sort_unstable_by_key(|r| std::cmp::Reverse(cost(r)));
+    let (n, all_us) = (rows.len(), rows.iter().map(cost).sum::<u64>());
+    let said: Vec<String> = rows
+        .iter()
+        .take(12)
+        .map(|(start, (len, in_place, watched, p))| {
+            let sum = |i: usize| p.iter().map(|w| w[i]).sum::<u64>();
+            let watch = match *watched {
+                NOT_WATCHED => "not watched",
+                GUARDED => "guarded",
+                _ => "watched",
+            };
+            format!(
+                "{start:#x} {:.1} MB ({}{watch}): {:.2} ms, {:.0} refreshes, {:.1} MB looked at, {:.2} MB copied (watch/compare/whole {:.0}/{:.0}/{:.0})",
+                *len as f64 / 1048576.0,
+                if *in_place { "in place, " } else { "" },
+                sum(3) as f64 / frames / 1000.0,
+                sum(0) as f64 / frames,
+                mb(sum(1)),
+                mb(sum(2)),
+                p[0][0] as f64 / frames,
+                p[1][0] as f64 / frames,
+                p[2][0] as f64 / frames,
+            )
+        })
+        .collect();
+    tracing::info!(
+        "refreshes per copy per frame (VICTORY_REFRESH_TOP): {n} copies, {:.2} ms in all; the costliest: {}",
+        all_us as f64 / frames / 1000.0,
+        said.join(" | ")
+    );
+}
 
 /// With the frame line: the buffer views that got a copy of their own
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept/pooled now.
