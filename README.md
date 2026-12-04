@@ -2,8 +2,8 @@
 
 **Versus** (`MrEvilGamer/versus`) is an independent, performance-focused compatibility layer for running Xbox Series (GDK) executables natively on Windows PCs. Built on top of open-source VIctory/Foxhound foundations (see *Credits*), Versus includes:
 
-- **1-Click Zero-Config Launcher ([`Play_GTA_VI.bat`](Play_GTA_VI.bat))**: Auto-builds with Fat-LTO + native CPU instructions if needed, auto-detects Streamline DLLs & title profiles, and gives 8 GB / 12+ GB / Frame Gen / Native presets out of the box.
-- **GDK `261000` Header Index & Structured Diagnostics**: Live COM slot resolution against installed Microsoft GDK headers and frame-time/device-removal diagnostics in `victory-core`.
+- **1-Click Zero-Config Launcher ([`Play_GTA_VI.bat`](Play_GTA_VI.bat))**: Auto-builds with Fat-LTO + native CPU instructions if needed, auto-detects upscaler libraries & profiles, and gives 8 GB / 12+ GB / Frame Gen / Native presets out of the box.
+- **Structured Runtime Diagnostics**: Frame-time histograms, device-removal diagnostics, and clean header-index tooling in `victory-core`.
 - **8 GB & 12+ GB GPU Optimizations**: Lock-free write-watch journal reads, scoped copy refreshes, texture block repacking, small buffer pooling, indirect batching mode 4, and Fat-LTO native builds.
 - **Loader**: maps the executable and its DLLs, binds their imports to the layer's own implementations, and runs the
   few instructions of the console's processor (Zen 2) that a PC's processor may lack.
