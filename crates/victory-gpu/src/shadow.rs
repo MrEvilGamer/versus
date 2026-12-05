@@ -3285,6 +3285,11 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
+    #[cfg(target_arch = "x86_64")]
+    if n >= 256 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor supports AVX2 and both slices have n bytes.
+        return unsafe { changed_runs_avx2(&now[..n], &was[..n]) };
+    }
     let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
@@ -3307,6 +3312,43 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
             i += 1;
         }
         runs.push((first, i - first));
+    }
+    runs
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut append = |start, len| match runs.last_mut() {
+        Some((at, n)) if *at + *n == start => *n += len,
+        _ => runs.push((start, len)),
+    };
+    for (block, (a, b)) in now.chunks(512).zip(was.chunks(512)).enumerate() {
+        if a == b {
+            continue;
+        }
+        let base = block * 512;
+        let (a_vec, a_tail) = a.as_chunks::<32>();
+        let (b_vec, b_tail) = b.as_chunks::<32>();
+        for (i, (x, y)) in a_vec.iter().zip(b_vec).enumerate() {
+            // SAFETY: each array holds a full unaligned vector.
+            let (x, y) = unsafe { (_mm256_loadu_si256(x.as_ptr().cast()), _mm256_loadu_si256(y.as_ptr().cast())) };
+            let mut changed = !_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)) as u32;
+            while changed != 0 {
+                let first = changed.trailing_zeros();
+                let len = (changed >> first).trailing_ones();
+                append(base + i * 32 + first as usize, len as usize);
+                // Adding the lowest set bit carries through the entire run of ones.
+                changed &= changed.wrapping_add(1 << first);
+            }
+        }
+        for (i, (x, y)) in a_tail.iter().zip(b_tail).enumerate() {
+            if x != y {
+                append(base + a_vec.len() * 32 + i, 1);
+            }
+        }
     }
     runs
 }
@@ -4501,6 +4543,20 @@ mod merge_tests {
             assert!(runs.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0), "{changes:?}");
         }
         assert!(changed_runs(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn changed_byte_runs_cross_vectors_blocks_and_the_shorter_tail() {
+        let was = [0u8; 1061];
+        let mut now = [0u8; 1060];
+        let ranges = [(31, 3), (95, 1), (510, 5), (577, 470), (1055, 5)];
+        for &(at, len) in &ranges {
+            now[at..at + len].fill(1);
+        }
+        assert_eq!(changed_runs(&now, &was[1..]), ranges);
+        assert_eq!(changed_runs(&was, &now), ranges);
+        assert_eq!(changed_runs(&now[..513], &was), [(31, 3), (95, 1), (510, 3)]);
+        assert!(changed_runs(&was, &was[1..]).is_empty());
     }
 }
 

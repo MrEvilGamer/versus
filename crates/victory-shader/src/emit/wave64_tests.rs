@@ -325,6 +325,23 @@ fn dispatched(shader: &HostShader, constants: &[u32]) -> Option<u32> {
     Some(out[0][0])
 }
 
+#[test]
+fn guarded_first_lane_reads_the_first_active_half() {
+    let native = native(&[
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+        0x7E1C_0500, // v_readfirstlane_b32 s14, v0 (thread index)
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0x7E04_020E, // v_mov_b32 v2, s14
+        0xE070_0000, 0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+    ]);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+    let shader = lowered(&native, &p, &HashSet::new()).expect("wave32 lowering");
+    for (lo, hi, expected) in [(0, 0, 0), (0, 1, 32), (0, 1 << 31, 63), (1 << 31, 1, 31), (4, 0, 2)] {
+        let Some(value) = dispatched(&shader, &[lo, hi]) else { return };
+        assert_eq!(value, expected, "EXEC {hi:08x}{lo:08x}");
+    }
+}
+
 /// The same sum inside `if (t >= s0) { ... }` on a host of 64-lane waves: the lanes below s0
 /// are elsewhere, and count as +0 in the console's tree.
 #[test]

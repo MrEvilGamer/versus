@@ -195,6 +195,31 @@ pub struct Waterfall {
     pub loads: Vec<Site>,
 }
 
+/// A compiler-generated loop with one read-only buffer access. The selected
+/// offset and descriptor are private to this iteration. A scalar consumer
+/// outside it could otherwise observe the *last* descriptor selected.
+fn private_buffer_waterfall(p: &Program, b: usize, accesses: &[usize], reads: &[Value], loads: &[Site]) -> bool {
+    let [access] = accesses else { return false };
+    let [load] = loads else { return false };
+    let block = &p.blocks[b];
+    let mut body = block.insts.iter().enumerate().filter(|(_, i)| !matches!(i.name(), "s_nop" | "s_waitcnt"));
+    let (Some((_, first)), Some((_, cmp)), Some((j, desc)), Some((k, fetch)), Some((_, update)), Some((_, branch))) =
+        (body.next(), body.next(), body.next(), body.next(), body.next(), body.next()) else { return false };
+    if body.next().is_some() || first.name() != "v_readfirstlane_b32" || reads.len() != 1
+        || !first.writes.iter().any(|w| w.1 == reads[0]) || cmp.name() != "v_cmpx_eq_u32"
+        || (b, j) != *load || desc.name() != "s_load_dwordx4" || k != *access
+        || !fetch.name().starts_with("buffer_load") || update.name() != "s_andn2_wrexec_b64"
+        || branch.name() != "s_cbranch_execnz"
+    {
+        return false;
+    }
+    let private = |v: Value| first.writes.iter().chain(&desc.writes).any(|w| w.1 == v);
+    !p.blocks.iter().enumerate().any(|(n, other)| {
+        other.phis.iter().any(|phi| phi.args.iter().copied().any(private))
+            || n != b && other.insts.iter().any(|i| i.reads.iter().any(|r| private(r.1)))
+    })
+}
+
 /// Traces every descriptor and scalar address of `p`, which runs as
 /// `stage`, to the root parameters in `layout`. Fails on the first one it
 /// cannot trace. `lanes`, `p` as one lane runs it, tells which paths the
@@ -360,6 +385,7 @@ pub fn track(
     }
     // Unproven, an offset read stays the first lane's (one uniform entry),
     // which is what the hardware reads outside a waterfall loop.
+    let mut retry = Vec::new();
     for (block, (accesses, mut reads, loads)) in offset_at {
         reads.sort_unstable();
         reads.dedup();
@@ -367,6 +393,25 @@ pub fn track(
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
             out.waterfall.loads.extend(loads);
+        } else if stage == HwStage::Cs && lanes.is_some_and(|st| !st.wide.is_empty())
+            && private_buffer_waterfall(p, block, &accesses, &reads, &loads)
+        {
+            retry.push((block, accesses, reads, loads));
+        }
+    }
+    // Widening a branch removes facts about individual lanes from the host
+    // control flow. Prove the descriptor selection and retry against the
+    // original guest masks. SSA sites and their operands are unchanged.
+    if !retry.is_empty()
+        && let Ok(guest) = crate::structure::structure(p)
+        && let Ok(original) = Tracer::new(p, layout, stage, Some(&guest))
+    {
+        for (block, accesses, reads, loads) in retry {
+            if let Ok(proof) = original.waterfall(block, &accesses, &reads) {
+                out.waterfall.compares.extend(proof.compares);
+                out.waterfall.reads.extend(proof.reads);
+                out.waterfall.loads.extend(loads);
+            }
         }
     }
     out.lane_copied = t.lane_copied.take();

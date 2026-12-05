@@ -1004,12 +1004,16 @@ impl Player {
                             let other = shaders.and_then(|dir| {
                                 let own = || frame.codes.get(i as usize).map(|c| c.hash[..8].iter().map(|b| format!("{b:02x}")).collect());
                                 let hash = title_hash(p, i).map(str::to_owned).or_else(own)?;
-                                std::fs::read(dir.join(format!("{hash}.dxil"))).ok()
+                                let file = format!("{hash}.dxil");
+                                // Linked mesh/pixel replacements are specific to a pipeline.
+                                std::fs::read(dir.join(p.id.to_string()).join(&file))
+                                    .or_else(|_| std::fs::read(dir.join(file))).ok()
                             });
                             taken.set(taken.get() || other.is_some());
                             other.or_else(|| recorded(i))
                         });
                         if taken.get() && m.is_err() {
+                            tracing::warn!(pipeline = p.id, name = %p.name, error = ?m.as_ref().err(), "replay shader replacement refused");
                             // Not for the root signature or the other stage recorded.
                             kept.fetch_add(1, Ordering::Relaxed);
                             m = super::pso::make(&device, &p.parts, root, recorded);
@@ -2519,8 +2523,14 @@ impl Player {
         // SAFETY: as above.
         unsafe {
             list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, *next);
-            list.Close()
-                .context("a list of the frame could not be recorded again")?;
+            if let Err(error) = list.Close() {
+                if let Some(q) = &self.info {
+                    for message in debug_messages(q) {
+                        eprintln!("{message}");
+                    }
+                }
+                return Err(error).context("a list of the frame could not be recorded again");
+            }
         }
         *next += 1;
         Ok(Built {

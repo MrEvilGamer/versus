@@ -605,22 +605,16 @@ pub(crate) fn sync_heaps() {
         let began = std::time::Instant::now();
         let taken = written.take(start as usize, end as usize);
         spent[0] += since(began);
-        let mut parts: Vec<(usize, usize)> = Vec::new();
-        for (range_from, range_end) in taken {
-            let mut page = range_from & !(crate::watch::PAGE - 1);
-            while page < range_end {
-                parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
-                page += crate::watch::PAGE;
-            }
-        }
         // (`VICTORY_VIEW_SPLIT_ADAPTIVE`: written records past the line raise
         // it before this pass mirrors, so they are mirrored in it.)
-        if let Some(top) = parts.iter().map(|&(_, to)| ((to - start as usize) as u64).div_ceil(step)).max()
+        if let Some(top) = taken.iter().map(|&(_, to)| ((to - start as usize) as u64).div_ceil(step)).max()
             && top > u64::from(mirrored_count)
         {
             host.title_reaches((top - 1).min(u64::from(heap.desc.count.saturating_sub(1))) as u32);
         }
         let mirrored_count = heap.desc.count.min(host.count());
+        // Whole records, each in one part only (watch-page boundary fix).
+        let parts = sync_record_parts(taken, start as usize, step, mirrored_count);
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
@@ -658,10 +652,15 @@ pub(crate) fn sync_heaps() {
                     let past = ((to - start as usize) as u64).div_ceil(step) - first_slot;
                     host::texture_slots_past_share(past, ((to - start as usize) as u64).div_ceil(step).saturating_sub(1));
                 }
-                // A record that straddles the range's ends is left
-                // to the range that holds its first byte.
-                let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
-                let lead = (start + first * step) as usize;
+                if slots.is_empty() {
+                    continue;
+                }
+                // Whole records (`sync_record_parts`): the first record starts
+                // the part, and a record across a watch-page boundary is a part
+                // of its own so writing only the second page still mirrors it.
+                let first = slots.start;
+                let lead = from;
+                let to = (start + slots.end * step) as usize;
                 let records: &[u8] = if in_place {
                     // Read where they are, each record once, and compared
                     // as it is read (`host::Copied::changes_in_place`).
@@ -964,6 +963,36 @@ pub(crate) fn sync_line(frames: f64) {
         split[3] / 1e6 / frames,
         split[4] / 1e6 / frames
     );
+}
+
+/// The parts of a heap to look at for the written byte ranges `taken`: the
+/// records (of `step` bytes from `start`, the first `count`) any of them
+/// touches, each in exactly one part. A part is a run of whole records within
+/// one watch page, or a single record that crosses a page boundary, so that a
+/// failed read of one page cannot hide the records of its neighbour.
+#[cfg(windows)]
+fn sync_record_parts(mut taken: Vec<(usize, usize)>, start: usize, step: u64, count: u32) -> Vec<(usize, usize)> {
+    if !taken.is_sorted_by_key(|part| part.0) {
+        taken.sort_unstable();
+    }
+    let mut parts = Vec::new();
+    let mut next = 0;
+    for (from, to) in taken {
+        if from >= to {
+            continue;
+        }
+        let slots = changed_slots(from, to, start, step, count);
+        let mut index = slots.start.max(next);
+        while index < slots.end {
+            let at = start + (index * step) as usize;
+            let left = crate::watch::PAGE - at % crate::watch::PAGE;
+            let n = (left as u64 / step).max(1).min(slots.end - index);
+            parts.push((at, at + (n * step) as usize));
+            index += n;
+        }
+        next = next.max(slots.end);
+    }
+    parts
 }
 
 /// Title descriptor slots in a changed byte range that have host counterparts.

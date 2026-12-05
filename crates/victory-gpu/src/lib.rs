@@ -85,7 +85,9 @@ pub mod root;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
+mod mip_bias;
 mod sampler;
+mod sharpen;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]

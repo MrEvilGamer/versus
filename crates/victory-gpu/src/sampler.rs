@@ -54,7 +54,7 @@ impl Fields {
         } else {
             finite_lod(self.max_lod, min_lod).max(min_lod)
         };
-        D3D12_SAMPLER_DESC {
+        let mut desc = D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: address_mode(self.address[0]),
             AddressV: address_mode(self.address[1]),
@@ -78,7 +78,9 @@ impl Fields {
             BorderColor: self.border,
             MinLOD: min_lod,
             MaxLOD: max_lod,
-        }
+        };
+        crate::mip_bias::apply(&mut desc);
+        desc
     }
 }
 

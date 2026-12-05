@@ -417,6 +417,8 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    /// Second pair of LDS words for a guarded first-lane read in a single console wave.
+    first_lane_pair: Option<u32>,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -2266,6 +2268,16 @@ impl<'a> Lower<'a> {
         // With half meets: a pair of dwords per console wave per meet, behind the program's
         // LDS. A site that does not fit is refused, never declared past the host's 32 KiB.
         let half_meet = HALF_MEETS.get() && s.wave_size == Some(32);
+        let first_lane_pair = if !half_meet && !LOCAL_WAVES.get() && !INDEPENDENT_LDS.get()
+            && exchange.is_some() && s.threads.is_some_and(|t| t.into_iter().product::<u32>() == 64)
+            && s.lds_dwords + 2 <= HOST_LDS_DWORDS && insts().any(|i| i.name() == "v_readfirstlane_b32")
+        {
+            let slot = s.lds_dwords;
+            s.lds_dwords += 2;
+            Some(slot)
+        } else {
+            None
+        };
         let (meet_base, meet_cap, meet_waves, wave_all, group_all) = if half_meet {
             let group = s.threads.map(|t| t.into_iter().product::<u32>()).unwrap_or(0);
             let waves = group.div_ceil(64).max(1);
@@ -2464,6 +2476,7 @@ impl<'a> Lower<'a> {
                 _ => Default::default(),
             },
             exchange,
+            first_lane_pair,
             clane: None,
             pair: None,
             halves,
@@ -5788,13 +5801,21 @@ impl<'a> Lower<'a> {
         }
         // the pair of dwords of this thread's console wave: its half's, then both
         let pair = self.exchange_pair(slot);
+        Ok(self.exchange_group_words(at, [(pair, mine)])[0])
+    }
+
+    /// Publish all words before the first barrier and finish all reads before reusing the slots.
+    fn exchange_group_words<const N: usize>(&mut self, at: usize, words: [(V, V); N]) -> [(V, V); N] {
+        self.sync_block = at;
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
-        let index = self.s.m.bin(at, Bin::Add, pair, half);
         let lds = self.s.lds();
-        let ptr = self.s.m.element(at, lds, index);
-        self.s.m.store(at, ptr, mine);
+        for (pair, value) in words {
+            let index = self.s.m.bin(at, Bin::Add, pair, half);
+            let ptr = self.s.m.element(at, lds, index);
+            self.s.m.store(at, ptr, value);
+        }
         let at = if self.half_meet {
             self.order_waves(at, self.reached_by_group())
         } else {
@@ -5802,18 +5823,19 @@ impl<'a> Lower<'a> {
             at
         };
         let one = self.s.m.i32(1);
-        let k1 = self.s.m.bin(at, Bin::Add, pair, one);
-        let p0 = self.s.m.element(at, lds, pair);
-        let p1 = self.s.m.element(at, lds, k1);
-        let lo = self.s.m.load(at, p0);
-        let hi = self.s.m.load(at, p1);
+        let result = words.map(|(pair, _)| {
+            let k1 = self.s.m.bin(at, Bin::Add, pair, one);
+            let p0 = self.s.m.element(at, lds, pair);
+            let p1 = self.s.m.element(at, lds, k1);
+            (self.s.m.load(at, p0), self.s.m.load(at, p1))
+        });
         // the slots are written again only after every thread read them
         if self.half_meet {
             let _ = self.order_waves(at, self.reached_by_group());
         } else {
             self.group_sync(at);
         }
-        Ok((lo, hi))
+        result
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
@@ -10780,6 +10802,12 @@ impl<'a> Lower<'a> {
                         let ((lo_has, hi_has), (lo, hi)) = if self.pairs.is_some() {
                             let both = self.exchange_pairs(&[has, mine]);
                             (both[0], both[1])
+                        } else if let Some(second) = self.first_lane_pair {
+                            // Both halves need the EXEC flag and value at the same point.
+                            let flags = self.exchange_pair(self.exchange.as_ref().unwrap().0);
+                            let values = self.s.m.i32(second);
+                            let [active, value] = self.exchange_group_words(c, [(flags, has), (values, mine)]);
+                            (active, value)
                         } else {
                             let has = self.exchange_halves(c, has)?;
                             let c = self.cur;

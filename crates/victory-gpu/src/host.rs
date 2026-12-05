@@ -3059,10 +3059,13 @@ impl Drop for Scratch {
 }
 
 const SCRATCH_CHUNK: u64 = 4 << 20;
-/// A list's first chunk when the chunks are shared ([`scratch_pool`]): most
-/// lists put a few constants or a rectangle's corners there, and every
-/// list that did took 4 MiB of the PC's memory for it.
-const SCRATCH_FIRST: u64 = 256 << 10;
+/// Short lists often need just a few constants. Grow through shared size
+/// classes as a list fills, up to the normal streaming chunk size.
+fn scratch_chunk_size(len: u64, previous: u64) -> u64 {
+    [64 << 10, 256 << 10, 1 << 20].into_iter()
+        .find(|&size| size >= len && size > previous)
+        .unwrap_or(SCRATCH_CHUNK)
+}
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
 /// The same with [`keep_freed`].
@@ -3119,6 +3122,16 @@ impl<T> Spare<T> {
         self.bytes += size;
         self.kept.push((thing, size));
         None
+    }
+
+    /// Remove the oldest idle chunks first. The caller releases them outside the lock.
+    fn trim_to(&mut self, keep: u64) -> Vec<(T, u64)> {
+        let mut count = 0;
+        while self.bytes > keep {
+            self.bytes -= self.kept[count].1;
+            count += 1;
+        }
+        self.kept.drain(..count).collect()
     }
 }
 
@@ -3177,15 +3190,30 @@ fn scratch_keep() -> Option<u64> {
     Some(if on { b } else { a })
 }
 
+fn scratch_limit() -> u64 {
+    scratch_keep().unwrap_or_else(|| {
+        if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { spare_most() }
+    })
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
-    {
-        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
-        ALIVE[4].fetch_sub(size, Ordering::Relaxed);
-        ALIVE[5].fetch_add(1, Ordering::Relaxed);
-        return Some(chunk);
+    if scratch_pool() {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(chunk) = spare.take(size) {
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[5].fetch_add(1, Ordering::Relaxed);
+            return Some(chunk);
+        }
+        // A pool full of unused sizes would refuse this size every time it
+        // comes back. Leave space for its return without raising the cap.
+        let limit = scratch_limit();
+        if size <= limit && spare.bytes > limit - size {
+            let freed = spare.trim_to(limit - size);
+            drop(spare);
+            release_spares(freed);
+        }
     }
     let (buffer, data) = if scratch_wb() {
         host.writeback_upload_buffer(size).or_else(|| host.upload_buffer(size))?
@@ -3216,12 +3244,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = scratch_keep().unwrap_or(if keep_freed() && !crate::residency::limited_host_ram() {
-                    SPARE_KEPT
-                } else {
-                    spare_most()
-                });
-                spare.give(chunk, size, limit)
+                spare.give(chunk, size, scratch_limit())
             } else {
                 Some(chunk)
             };
@@ -3260,20 +3283,16 @@ pub(crate) static SPARE_PRESSURE_TRIMMED: [std::sync::atomic::AtomicU64; 2] = [c
 /// Drops spare scratch chunks kept idle when host memory is pressured, the
 /// oldest first, down to `keep` bytes.
 fn trim_spare_chunks(keep: u64) {
-    let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut n = 0;
-        while n < spare.kept.len() && spare.bytes > keep {
-            spare.bytes -= spare.kept[n].1;
-            n += 1;
-        }
-        if n == 0 {
-            return;
-        }
-        spare.kept.drain(..n).collect()
-    };
+    let freed = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim_to(keep);
+    if freed.is_empty() {
+        return;
+    }
     SPARE_PRESSURE_TRIMMED[0].fetch_add(freed.len() as u64, Ordering::Relaxed);
     SPARE_PRESSURE_TRIMMED[1].fetch_add(freed.iter().map(|(_, s)| *s).sum::<u64>(), Ordering::Relaxed);
+    release_spares(freed);
+}
+
+fn release_spares(freed: Vec<(Chunk, u64)>) {
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
@@ -5503,6 +5522,7 @@ impl Drop for ProfClose<'_> {
 }
 mod fps;
 mod mark;
+mod dial;
 mod panel;
 mod place;
 pub(crate) mod present_aside;
@@ -9710,8 +9730,8 @@ impl HostList {
             (s.current, s.used) = (s.current + 1, 0);
         }
         if s.current == s.chunks.len() {
-            let size = if scratch_pool() && s.chunks.is_empty() && len <= SCRATCH_FIRST {
-                SCRATCH_FIRST
+            let size = if scratch_pool() {
+                scratch_chunk_size(len, s.chunks.last().map_or(0, |c| c.1))
             } else {
                 SCRATCH_CHUNK
             };
@@ -12207,6 +12227,7 @@ struct Presenter {
     tearing: bool,
     presents_tearing: bool,
     panel: panel::Panel,
+    dial: dial::Dial,
 }
 
 /// Whether the swap chain may show a frame at once rather than at the next
@@ -13583,6 +13604,7 @@ impl Host {
             }
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
+            p.dial.frame();
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
@@ -13712,6 +13734,7 @@ impl Host {
                 tearing,
                 presents_tearing: tearing,
                 panel: panel::Panel::new(),
+                dial: dial::Dial::new(),
             })
         }
     }
@@ -14598,7 +14621,38 @@ mod trail {
 
 #[cfg(test)]
 mod spare {
-    use super::Spare;
+    use super::{SCRATCH_CHUNK, Spare, scratch_chunk_size};
+
+    #[test]
+    fn scratch_grows_for_the_request_and_stops_at_the_streaming_size() {
+        let sizes = [64 << 10, 256 << 10, 1 << 20, SCRATCH_CHUNK];
+        let mut previous = 0;
+        for size in sizes {
+            assert_eq!(scratch_chunk_size(256, previous), size);
+            assert_eq!(scratch_chunk_size(size, 0), size);
+            if previous != 0 {
+                assert_eq!(scratch_chunk_size(previous + 256, 0), size);
+            }
+            previous = size;
+        }
+        assert_eq!(scratch_chunk_size(256, SCRATCH_CHUNK), SCRATCH_CHUNK);
+    }
+
+    #[test]
+    fn trimming_idle_sizes_leaves_room_for_the_size_that_missed() {
+        let mut spare = Spare::new();
+        for id in 0..8 {
+            assert_eq!(spare.give(id, 1, 8), None);
+        }
+        assert_eq!(spare.take(4), None);
+        assert_eq!(spare.trim_to(8 - 4), [(0, 1), (1, 1), (2, 1), (3, 1)]);
+        assert_eq!(spare.give(8, 4, 8), None);
+        assert_eq!(spare.bytes, 8);
+        assert_eq!(spare.take(4), Some(8));
+        assert_eq!(spare.take(1), Some(7));
+        assert_eq!(spare.trim_to(0), [(4, 1), (5, 1), (6, 1)]);
+        assert_eq!(spare.bytes, 0);
+    }
 
     /// Kept things come back by size, the last given first, and nothing is
     /// kept past the limit.

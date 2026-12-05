@@ -305,6 +305,38 @@ static FG_READY: AtomicBool = AtomicBool::new(false);
 static REFLEX_ON: AtomicBool = AtomicBool::new(false);
 
 /// Whether Reflex paces this process (set up with frame generation).
+/// Requested standalone NVIDIA Reflex mode (`VICTORY_REFLEX=off|on|boost`).
+fn reflex_mode_from(s: &str) -> u32 {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" | "low" => abi::REFLEX_LOW_LATENCY,
+        "boost" | "2" => abi::REFLEX_LOW_LATENCY_WITH_BOOST,
+        _ => abi::REFLEX_OFF,
+    }
+}
+
+fn reflex_mode_requested() -> u32 {
+    std::env::var("VICTORY_REFLEX").map_or(abi::REFLEX_OFF, |v| reflex_mode_from(&v))
+}
+
+/// Live-updates NVIDIA Reflex mode from `F8` Versus Settings when Streamline Reflex is loaded.
+pub(crate) fn set_reflex_live(value: &str) {
+    let Some(functions) = FUNCTIONS.get() else { return };
+    let Some(reflex) = functions.reflex_set_options else { return };
+    let mode = reflex_mode_from(value);
+    let options = abi::ReflexOptions {
+        base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
+        mode,
+        frame_limit_us: 0,
+        use_markers_to_optimize: false,
+        virtual_key: 0,
+        id_thread: 0,
+    };
+    // SAFETY: filled options.
+    let code = unsafe { reflex(&options) };
+    REFLEX_ON.store(mode != abi::REFLEX_OFF, Release);
+    tracing::info!(code, mode, result = abi::result_name(code), "Streamline: Reflex mode updated live");
+}
+
 pub(crate) fn reflex_on() -> bool {
     REFLEX_ON.load(Acquire)
 }
@@ -642,6 +674,8 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     }
     if framegen_asked {
         features.extend([abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL]);
+    } else if reflex_mode_requested() != abi::REFLEX_OFF {
+        features.extend([abi::FEATURE_REFLEX, abi::FEATURE_PCL]);
     }
     let preferences = abi::Preferences {
         base: abi::BaseStructure::new(abi::PREFERENCES, 1),
@@ -980,6 +1014,25 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         FG_READY.store(have && queue.is_some(), Release);
         if !(have && queue.is_some()) {
             tracing::warn!("DLSS Frame Generation stays off: the device hand-over to Streamline did not complete");
+        }
+    } else if reflex_mode_requested() != abi::REFLEX_OFF {
+        functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
+        functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
+        log_version(sl, abi::FEATURE_REFLEX, "Reflex");
+        if let Some(reflex) = functions.reflex_set_options {
+            let mode = reflex_mode_requested();
+            let options = abi::ReflexOptions {
+                base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
+                mode,
+                frame_limit_us: 0,
+                use_markers_to_optimize: false,
+                virtual_key: 0,
+                id_thread: 0,
+            };
+            // SAFETY: filled options.
+            let code = unsafe { reflex(&options) };
+            REFLEX_ON.store(true, Release);
+            tracing::info!(code, mode, result = abi::result_name(code), "Streamline: standalone Reflex low latency enabled (VICTORY_REFLEX)");
         }
     }
     let _ = FUNCTIONS.set(functions);
@@ -1340,6 +1393,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
+    if let Some((ref out_tex, out_state)) = textures[OUTPUT] {
+        crate::sharpen::after_dlss(host, out_tex, out_state, camera.output);
+    }
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
@@ -1414,6 +1470,9 @@ fn fsr_evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     }
     if let Err(why) = fsr_upscale::record(&host.list, &textures, up.context, &camera, up.pre_exposure, up.frame_ms) {
         return fail(&why);
+    }
+    if let Some((ref out_tex, out_state)) = textures[OUTPUT] {
+        crate::sharpen::after_dlss(host, out_tex, out_state, camera.output);
     }
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);

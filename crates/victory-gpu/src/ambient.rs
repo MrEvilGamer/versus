@@ -46,7 +46,7 @@
 //! direction ([`Role::Miss`]); the screen-space resolve that comes next
 //! still writes what it found over it.
 
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, Ordering, Ordering as AtomicOrdering};
 
 use std::sync::{LazyLock, Mutex, OnceLock};
 
@@ -65,6 +65,9 @@ pub(crate) enum Role {
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
+    /// Filters the light transparent surfaces and particles get, a volume
+    /// before the eye (`VICTORY_AMBIENT_ALPHA`).
+    Alpha,
     /// Gives the reflection rays that found nothing the sky's light (not the
     /// volumetric nor the screen probes' miss programs).
     Miss,
@@ -110,6 +113,7 @@ struct Names {
     resolve: Option<Name>,
     radiance: Option<Name>,
     air: Option<Name>,
+    alpha: Option<Name>,
     /// Followed by the eight hex digits of a variant's hash and `_`.
     miss: Option<Name>,
 }
@@ -122,6 +126,7 @@ fn title_names() -> &'static Names {
             resolve: crate::title::name("ambient.resolve"),
             radiance: crate::title::name("ambient.radiance"),
             air: crate::title::name("ambient.air"),
+            alpha: crate::title::name("ambient.alpha"),
             miss: crate::title::name("ambient.miss"),
         };
         if names.resolve.is_none() && names.radiance.is_none() && names.air.is_none() && names.miss.is_none() {
@@ -219,7 +224,7 @@ pub(crate) fn follows(role: Role) -> bool {
 
 /// A role whose shape is one bound place.
 fn weak(role: Role) -> bool {
-    matches!(role, Role::Radiance | Role::Air)
+    matches!(role, Role::Radiance | Role::Air | Role::Alpha)
 }
 
 /// The programs found by shape, by role ([`Role`] as an index): their
@@ -306,6 +311,8 @@ fn role_in(container: &[u8], names: &Names) -> Option<Role> {
         Some(Role::Radiance)
     } else if holds(names.air) {
         Some(Role::Air)
+    } else if alpha() > 0.0 && holds(names.alpha) {
+        Some(Role::Alpha)
     } else if names.miss.is_some_and(|name| is_miss(container, name)) {
         Some(Role::Miss)
     } else {
@@ -330,6 +337,8 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where transparent surfaces and particles write their filtered light volume.
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
 /// of the picture's size).
@@ -355,9 +364,35 @@ fn parse(set: &str) -> Set {
     }
 }
 
+fn set_bits() -> &'static std::sync::atomic::AtomicU32 {
+    static SET: OnceLock<std::sync::atomic::AtomicU32> = OnceLock::new();
+    SET.get_or_init(|| {
+        let initial = match parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()) {
+            Set::Off => 0.0f32,
+            Set::Estimate(v) => v,
+            Set::Constant(v) => -v,
+        };
+        std::sync::atomic::AtomicU32::new(initial.to_bits())
+    })
+}
+
 fn set() -> Set {
-    static SET: OnceLock<Set> = OnceLock::new();
-    *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
+    let v = f32::from_bits(set_bits().load(Ordering::Relaxed));
+    if v > 0.0 {
+        Set::Estimate(v)
+    } else if v < 0.0 {
+        Set::Constant(-v)
+    } else {
+        Set::Off
+    }
+}
+
+pub(crate) fn live_ambient() -> f32 {
+    f32::from_bits(set_bits().load(Ordering::Relaxed)).max(0.0)
+}
+
+pub(crate) fn set_live_ambient(v: f32) {
+    set_bits().store(v.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
 }
 
 /// Whether a stand-in is on (for the diffuse light or for reflections):
@@ -384,9 +419,34 @@ fn parse_specular(set: &str) -> Option<Specular> {
     Some(Specular { share, sky })
 }
 
+fn specular_share_bits() -> &'static std::sync::atomic::AtomicU32 {
+    static SET: OnceLock<std::sync::atomic::AtomicU32> = OnceLock::new();
+    SET.get_or_init(|| {
+        let initial = parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default())
+            .map_or(0.0f32, |s| s.share);
+        std::sync::atomic::AtomicU32::new(initial.to_bits())
+    })
+}
+
+fn specular_sky_default() -> f32 {
+    static SKY: OnceLock<f32> = OnceLock::new();
+    *SKY.get_or_init(|| {
+        parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default())
+            .map_or(0.0, |s| s.sky)
+    })
+}
+
 fn specular() -> Option<Specular> {
-    static SET: OnceLock<Option<Specular>> = OnceLock::new();
-    *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
+    let share = f32::from_bits(specular_share_bits().load(Ordering::Relaxed));
+    (share > 0.0).then_some(Specular { share, sky: specular_sky_default() })
+}
+
+pub(crate) fn live_specular() -> f32 {
+    f32::from_bits(specular_share_bits().load(Ordering::Relaxed))
+}
+
+pub(crate) fn set_live_specular(v: f32) {
+    specular_share_bits().store(v.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
 }
 
 /// Whether the reflections' stand-in reads the depth plane of the frame's
@@ -419,49 +479,133 @@ pub(crate) fn miss_frame_depth() -> bool {
 /// keep counts each place's light by that share. Light that is the
 /// surface's own (lamps) is counted down as well where the stand-in raised
 /// it: shortcut, no albedo to tell the two apart.
+fn once_flag() -> &'static std::sync::atomic::AtomicBool {
+    static ON: OnceLock<std::sync::atomic::AtomicBool> = OnceLock::new();
+    ON.get_or_init(|| std::sync::atomic::AtomicBool::new(
+        std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1"),
+    ))
+}
+
 fn once() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1"))
+    once_flag().load(Ordering::Relaxed)
+}
+
+pub(crate) fn live_once() -> bool {
+    once()
+}
+
+pub(crate) fn set_live_once(v: bool) {
+    once_flag().store(v, Ordering::Relaxed);
 }
 
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
-fn air() -> f32 {
-    static SET: OnceLock<f32> = OnceLock::new();
-    *SET.get_or_init(|| {
+fn air_bits() -> &'static std::sync::atomic::AtomicU32 {
+    static SET: OnceLock<std::sync::atomic::AtomicU32> = OnceLock::new();
+    SET.get_or_init(|| {
         let set = std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default();
-        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+        let v = set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+        std::sync::atomic::AtomicU32::new(v.to_bits())
     })
+}
+
+fn air() -> f32 {
+    f32::from_bits(air_bits().load(Ordering::Relaxed))
+}
+
+pub(crate) fn live_air() -> f32 {
+    air()
+}
+
+pub(crate) fn set_live_air(v: f32) {
+    air_bits().store(v.clamp(0.0, 8.0).to_bits(), Ordering::Relaxed);
+}
+
+/// The most light transparent surfaces and particles get from their volume,
+/// as a multiple of the light around (`VICTORY_AMBIENT_ALPHA=<multiple>`;
+/// unset: 1, on; 0: what the title has; [`Role::Alpha`]).
+fn alpha_bits() -> &'static std::sync::atomic::AtomicU32 {
+    static SET: OnceLock<std::sync::atomic::AtomicU32> = OnceLock::new();
+    SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_ALPHA").unwrap_or_else(|_| "1".into());
+        let v = set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+        std::sync::atomic::AtomicU32::new(v.to_bits())
+    })
+}
+
+fn alpha() -> f32 {
+    f32::from_bits(alpha_bits().load(Ordering::Relaxed))
+}
+
+#[allow(dead_code)]
+pub(crate) fn set_live_alpha(v: f32) {
+    alpha_bits().store(v.clamp(0.0, 8.0).to_bits(), Ordering::Relaxed);
 }
 
 /// Which colours of what the probes' memory held are taken as garbage and dropped
 /// (`VICTORY_AMBIENT_FILTER`): 0 none; 1 (unset) magenta and deep blue, as in 0.8.2; 2 neon green
-/// too. The green clause after VIctory-xmem 5a60834 (lobomfz; ported there from coastingVI by
-/// way of dfmbrollins/victory-linux-nvidia; GPL-3.0-or-later, as this). 0.8.3 made 2 the default
-/// with no comparison: probe light that is green on its own could be dropped with it.
-fn garbage() -> u32 {
-    static SET: OnceLock<u32> = OnceLock::new();
-    *SET.get_or_init(|| {
+/// too.
+fn garbage_atomic() -> &'static std::sync::atomic::AtomicU32 {
+    static SET: OnceLock<std::sync::atomic::AtomicU32> = OnceLock::new();
+    SET.get_or_init(|| {
         let set = std::env::var("VICTORY_AMBIENT_FILTER").unwrap_or_default();
         let kinds = set.trim().parse().ok().filter(|v: &u32| *v <= 2).unwrap_or(1);
         tracing::info!(kinds, "probe colours taken as garbage: 0 none, 1 magenta and deep blue, 2 neon green too (VICTORY_AMBIENT_FILTER)");
-        kinds
+        std::sync::atomic::AtomicU32::new(kinds)
     })
 }
 
+fn garbage() -> u32 {
+    garbage_atomic().load(Ordering::Relaxed)
+}
+
+pub(crate) fn live_filter() -> u32 {
+    garbage()
+}
+
+pub(crate) fn set_live_filter(v: u32) {
+    garbage_atomic().store(v.min(2), Ordering::Relaxed);
+}
+
 /// Strength and radius of the creases' shade.
-fn shade() -> [f32; 2] {
-    static SET: OnceLock<[f32; 2]> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let mut shade = [1.0, 0.6];
+fn shade_strength_bits() -> &'static std::sync::atomic::AtomicU32 {
+    static SET: OnceLock<std::sync::atomic::AtomicU32> = OnceLock::new();
+    SET.get_or_init(|| {
+        let mut shade = [1.0f32, 0.6];
         let set = std::env::var("VICTORY_AMBIENT_SHADE").unwrap_or_default();
         for (to, v) in shade.iter_mut().zip(set.split(',')) {
             if let Ok(v) = v.trim().parse() {
                 *to = v;
             }
         }
-        shade
+        std::sync::atomic::AtomicU32::new(shade[0].to_bits())
     })
+}
+
+fn shade_radius_default() -> f32 {
+    static RAD: OnceLock<f32> = OnceLock::new();
+    *RAD.get_or_init(|| {
+        let mut shade = [1.0f32, 0.6];
+        let set = std::env::var("VICTORY_AMBIENT_SHADE").unwrap_or_default();
+        for (to, v) in shade.iter_mut().zip(set.split(',')) {
+            if let Ok(v) = v.trim().parse() {
+                *to = v;
+            }
+        }
+        shade[1]
+    })
+}
+
+fn shade() -> [f32; 2] {
+    [f32::from_bits(shade_strength_bits().load(Ordering::Relaxed)), shade_radius_default()]
+}
+
+pub(crate) fn live_shade() -> f32 {
+    f32::from_bits(shade_strength_bits().load(Ordering::Relaxed))
+}
+
+pub(crate) fn set_live_shade(v: f32) {
+    shade_strength_bits().store(v.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
 }
 
 
@@ -586,9 +730,32 @@ const STATS_BYTES: u64 = 24;
 ///
 /// Before (2026-12-02): the floor halved in about 8 s in a close view and followed the slow mean
 /// when the view read as all sky: in a close shot it fell from 7.4 to 1.9 in 20 s, then to 0.
+fn floor_share_bits() -> &'static std::sync::atomic::AtomicU32 {
+    static SET: OnceLock<std::sync::atomic::AtomicU32> = OnceLock::new();
+    SET.get_or_init(|| {
+        let initial = parse_floor(std::env::var("VICTORY_AMBIENT_FLOOR").ok().as_deref()).share;
+        std::sync::atomic::AtomicU32::new(initial.to_bits())
+    })
+}
+
+fn floor_least_default() -> f32 {
+    static LEAST: OnceLock<f32> = OnceLock::new();
+    *LEAST.get_or_init(|| parse_floor(std::env::var("VICTORY_AMBIENT_FLOOR").ok().as_deref()).least)
+}
+
 fn floor_set() -> Floor {
-    static SET: OnceLock<Floor> = OnceLock::new();
-    *SET.get_or_init(|| parse_floor(std::env::var("VICTORY_AMBIENT_FLOOR").ok().as_deref()))
+    Floor {
+        share: f32::from_bits(floor_share_bits().load(Ordering::Relaxed)),
+        least: floor_least_default(),
+    }
+}
+
+pub(crate) fn live_floor() -> f32 {
+    f32::from_bits(floor_share_bits().load(Ordering::Relaxed))
+}
+
+pub(crate) fn set_live_floor(v: f32) {
+    floor_share_bits().store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
 }
 
 /// [`floor_set`]: the floor's share of the room's light (0: off) and the least light in a close
@@ -887,7 +1054,7 @@ fn note_role(role: Role, recorded: bool) {
     let at = match role {
         Role::Resolve => 0,
         Role::Radiance => 1,
-        Role::Air => 2,
+        Role::Air | Role::Alpha => 2,
         Role::Miss => 3,
     };
     FOLLOWED[at][usize::from(!recorded)].fetch_add(1, Relaxed);
@@ -953,6 +1120,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
+    if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
+        return false;
+    }
     note_role(role, true);
     static SAID: Mutex<u32> = Mutex::new(0);
     {
@@ -1000,7 +1170,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
-    words[10] = air().to_bits();
+    words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(kept);
     words[13] = garbage();
@@ -1040,7 +1210,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     floor_line(data);
                 }
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air | Role::Alpha => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
@@ -1101,6 +1271,7 @@ mod tests {
             resolve: Some(name(b"CS_Test_Resolve")),
             radiance: Some(name(b"CS_Test_Radiance")),
             air: Some(name(b"CS_Test_Air")),
+            alpha: None,
             miss: Some(name(b"CS_TestMiss_")),
         };
         let role = |c: &[u8]| role_in(c, &names);

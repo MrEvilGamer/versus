@@ -140,6 +140,12 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bo
 unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
     static ENHANCED: OnceLock<bool> = OnceLock::new();
     let enhanced = *ENHANCED.get_or_init(|| {
+        // Frame recordings serialize legacy alias and UAV barriers. Use the
+        // equivalent path below so replay also orders these accesses.
+        #[cfg(feature = "diagnostics")]
+        if crate::replay::record::on() {
+            return false;
+        }
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
         // SAFETY: a feature structure of its size.
         let known = unsafe {

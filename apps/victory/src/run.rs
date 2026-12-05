@@ -412,14 +412,23 @@ pub fn run(
         let (up, scale) = (upscaler_values(mode), scale_values(mode.scale()));
         let applied = match upscaler_route {
             Some(p) => victory_loader::patch_groups::apply_prepared(p, &[("upscaler_path", &up), ("scene_scale", &scale)], &mut prepared)
-                .map(|_| ())
+                .map(|_| true)
                 .map_err(|e| e.to_string()),
-            None => Err(no_route.to_string()),
+            None => match with_groups(&["scene_scale"]) {
+                Some(p) => victory_loader::patch_groups::apply_prepared(p, &[("scene_scale", &scale)], &mut prepared)
+                    .map(|_| false)
+                    .map_err(|e| e.to_string()),
+                None => Err(no_route.to_string()),
+            },
         };
         match applied {
-            Ok(()) => {
+            Ok(true) => {
                 println!("display        the title's output, scene at {} of it through its FidelityFX path ({})", mode.scale(), mode.name());
                 cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
+            }
+            Ok(false) => {
+                println!("display        scene_scale patched to {} ({}) (profile has scene_scale without upscaler_path)", mode.scale(), mode.name());
+                cfg.cache_subdir(&format!("images/scale-{}", mode.name()))?
             }
             Err(e) => {
                 println!("upscaling      the title's FidelityFX path was not patched in: {e}");
