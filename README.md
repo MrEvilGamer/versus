@@ -1,18 +1,13 @@
 # Versus
 
-**Versus** (`MrEvilGamer/versus`) is an independent, performance-focused compatibility layer for running Xbox Series (GDK) executables natively on Windows PCs. Built on top of open-source VIctory/Foxhound foundations (see *Credits*), Versus includes:
+**Versus** (`MrEvilGamer/versus`) is an independent, performance-focused compatibility layer for running console D3D12 executables natively on Windows PCs.
 
-- **Structured Runtime Diagnostics**: Frame-time histograms, device-removal diagnostics, and clean header-index tooling in `victory-core`.
-- **8 GB & 12+ GB GPU Optimizations**: Lock-free write-watch journal reads, scoped copy refreshes, texture block repacking, small buffer pooling, indirect batching mode 4, and Fat-LTO native builds.
-- **Loader**: maps the executable and its DLLs, binds their imports to the layer's own implementations, and runs the
-  few instructions of the console's processor (Zen 2) that a PC's processor may lack.
-- **Graphics**: implements the console's Direct3D 12 variant on the PC's Direct3D 12, and translates the console GPU's
-  native shader code (RDNA 2 instructions) into DXIL. Console memory the GPU reads is mirrored into host resources.
-  Optional: NVIDIA DLSS and frame generation through Streamline, AMD FSR through FidelityFX.
-- **Memory and system**: the console's memory APIs (physical pages, mappings, placeholders), files and storage
-  (including DirectStorage requests), threads and timing, users, saves, packages.
-- **Audio and input**: the console's audio decoding and output, and its gamepad API on XInput, HID pads or keyboard
-  and mouse.
+### Highlights
+- **Live `F8` Graphics Settings UI (`versus-graphics.exe`)**: Borderless dark settings menu you can open anytime in-game with **`F8`** to tune Ambient GI, Specular Reflections (mirror/glass fix), Indoor Dust Limit, NIS/CAS Sharpening, and Texture LOD Bias live on the next frame.
+- **8 GB & 12+ GB GPU Optimizations**: 4 KiB small-texture packing (`VICTORY_POOL_SMALL=1`, saves ~1.5 GB VRAM), watch-page descriptor boundary mirroring, lock-free write-watch journal reads, scoped copy refreshes, texture block repacking, small buffer pooling, indirect batching, and Fat-LTO native builds.
+- **Crisp Upscaling & Low Latency**: NVIDIA DLSS & Frame Generation (Streamline), AMD FSR (FidelityFX), built-in **NIS / CAS post-DLSS sharpener** (`VICTORY_SHARPEN`), **Texture LOD Bias** (`VICTORY_MIP_BIAS`), `scene_scale` fallback patching, and **Standalone NVIDIA Reflex** (`VICTORY_REFLEX=off|on|boost`).
+- **Visual & Lighting Fixes**: Wave32 underwater compute support, bounded indoor particle/dust lighting (`VICTORY_AMBIENT_ALPHA=1`), and indirect-lighting / specular reflection stand-ins for RT-off play.
+- **Structured Runtime Diagnostics**: Frame-time histograms, device-removal diagnostics, and header-index tooling in `victory-core`.
 
 > **This repository contains no game files, code or assets**, and none are distributed with its releases. Versus
 > runs only files you already have the right to use. Versus is not affiliated with or endorsed by Microsoft/Xbox,
@@ -32,51 +27,46 @@
 
 ## Quick start
 
-No tools and no build: about 10 minutes.
+1. **Build or Download Versus**: Build `victory.exe` (`cargo build --profile dist`) or grab the latest release from [MrEvilGamer/versus Releases](https://github.com/MrEvilGamer/versus/releases). Place `versus-graphics.exe` beside `victory.exe` for the live **`F8`** settings UI.
+2. **For NVIDIA DLSS & Reflex:** Download `streamline-sdk-v2.14.16.zip` from <https://github.com/NVIDIA-RTX/Streamline/releases>, unpack it, and set `VICTORY_STREAMLINE_DIR=<path>\bin\x64`.
+3. **For AMD FSR (any card):** Download AMD's [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases) (2.x) and set `VICTORY_FIDELITYFX_DIR=<path>`.
+4. **Local Title Profile:** Place your own `profile.toml` and BCPack table file in `%LOCALAPPDATA%\victory\profiles\<profile-folder>\` (or set `VICTORY_TITLE_PROFILE_DIR`). Verify with:
+   ```bat
+   victory.exe title-profile status "<path-to-executable>"
+   ```
+5. **Press `F8` in-game** to open **Versus Settings** (`versus-graphics.exe`) and adjust lighting, reflections, sharpening, and texture LOD bias live without restarting. Press **`F3`** to toggle the on-screen stats panel.
 
-1. **Download** `foxhound-windows-x64.zip` from the [latest release](https://github.com/readmet3xt-lab/foxhound/releases)
-   and unpack the **whole** zip into one folder. It holds `Foxhound.exe` (the launcher), `victory.exe` (the layer), a
-   README and the licence. No game files and nothing of NVIDIA's or AMD's are in it.
-2. **Start `Foxhound.exe`.** Windows may warn about an unknown publisher (the programs are not signed): "More info",
-   then "Run anyway". The release notes give each file's SHA-256 (see *Troubleshooting* for antivirus warnings).
-3. **Choose the program's folder.** The first start asks once for the folder that holds the program's `.exe` (a
-   folder above it is found too), puts a "Foxhound" shortcut on the desktop and offers **Recommended settings**: it
-   looks at your card, monitor, RAM and processor, shows what it would set, and sets it after a yes.
-4. **For DLSS (NVIDIA RTX):** NVIDIA's licence does not let us ship Streamline, so download
-   `streamline-sdk-v2.14.16.zip` from <https://github.com/NVIDIA-RTX/Streamline/releases>, unpack it anywhere, and in
-   the launcher press the button in the **Streamline folder** row and choose the unpacked folder (or its `bin\x64`).
-   A folder named `streamline` beside `Foxhound.exe` is found without asking. Until then DLSS is greyed out.
-5. **For FSR (any card):** download AMD's [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases)
-   (2.x), unpack it anywhere, and in the launcher press the button in the **FidelityFX folder** row and choose the
-   unpacked SDK folder. A folder named `fidelityfx` beside `Foxhound.exe` is found without asking. The DLLs used are
-   AMD's signed `amd_fidelityfx_upscaler_dx12.dll` (FSR upscaling), `amd_fidelityfx_loader_dx12.dll` and
-   `amd_fidelityfx_framegeneration_dx12.dll` (FSR frame generation). Without the launcher, put them in a folder named
-   `fidelityfx` beside `victory.exe`, or name their folder in `VICTORY_FIDELITYFX_DIR`.
-6. **Load the title profile** (see *Title profiles*). It is two files, `profile.toml` and `bcpack-tables.bin`: keep
-   them together. Press **Load title profile…** and choose `profile.toml`, or put both files beside `Foxhound.exe`
-   or the program's `.exe`, where they are found as they are. The profile row then says **Loaded**. Without it the
-   1440p output, DLSS, FSR and frame generation are off, packed textures are flat colour, and lit places flood with
-   white glare (the light estimate needs the profile). A copy installed with
-   the button wins over files placed beside the programs: after an update, load the new profile with the button.
-7. **Choose your settings** (see *Recommended settings* and *Upscaling and frame generation*) and press **Play**.
-   The **Ray tracing** row is Off by default; *Software* is experimental, costs frame rate, and re-prepares shaders
-   once when changed.
-8. **The "Getting ready" window** comes up before the first start and after updates: it translates the program's
-   shaders (a few minutes, once per version of foxhound and set of switches) and compiles the pipelines earlier runs
-   used (seconds; minutes after an update of foxhound or of the graphics driver). With a title profile that lists
-   the program's pipelines (0.8.3.5's does), the first time compiles all of them ahead: many minutes, once (16 minutes
-   for 88,604 pipelines on the PC it was measured on), those drawn first first. **Let it finish.** It has
-   no close box; "Cancel" asks first and keeps what is done. During pipeline compiling, **"Skip: compile while
-   playing"** starts at once, with a slow picture in new scenes at first.
-9. **While playing, F1** opens the settings. Each one says whether it takes effect "at once" or "after restart";
-   "Restart the game" and "Quit the game" are in the same menu. The **Frame-rate counter** row shows a small
-   counter in the upper left corner; "Statistics on screen" (off by default) shows a box of numbers there instead,
-   which F3 hides and shows.
+## Easy Recommended Presets
 
-**Without a pipeline list, the very first run is slow, once.** A scene shown for the first time on your PC compiles
-its pipelines while you play: for about a minute the picture runs at a few frames a second and objects are missing.
-Every pipeline is written down; from the next start on, the "Getting ready" window compiles them ahead. A title
-profile with a pipeline list (0.8.3.5's) has them compiled before the first start instead.
+Copy these environment variables into your launch `.bat` before calling `victory.exe run "<executable>" --console series-s --execute`:
+
+### 8 GB VRAM GPUs (e.g. RTX 3060 Ti / 4060 / 4060 Ti) — Best Balance of FPS & Crisp 1440p
+```bat
+set "VICTORY_DISPLAY=fullscreen"
+set "VICTORY_FPS_OVERLAY=1"
+set "VICTORY_POOL_SMALL=1"
+set "VICTORY_DLSS=1"
+set "VICTORY_DLSS_MODE=performance"
+set "VICTORY_SHARPEN=0.7"
+set "VICTORY_SHARPENER=nis"
+set "VICTORY_MIP_BIAS=auto-soft"
+set "VICTORY_REFLEX=boost"
+set "VICTORY_FRAMEGEN=1"
+set "VICTORY_VRAM_BUDGET_MB=6144"
+set "VICTORY_BVH_BUILDER=0"
+set "VICTORY_AMBIENT=0.8"
+set "VICTORY_AMBIENT_ONCE=1"
+set "VICTORY_AMBIENT_ALPHA=1"
+set "VICTORY_AMBIENT_SPECULAR=0.5"
+set "VICTORY_AMBIENT_FILTER=2"
+```
+*(Tip: If you use NVIDIA Smooth Motion in the NVIDIA App instead of in-engine Frame Gen, set `VICTORY_FRAMEGEN=0` so you don't double-generate frames or spend extra VRAM.)*
+
+### 12+ GB VRAM GPUs (e.g. RTX 4070 / 4080 / 5070 Ti)
+- Use `--console series-x` with `VICTORY_DLSS_MODE=balanced` (or `quality`), `VICTORY_SHARPEN=0.5`, `VICTORY_MIP_BIAS=auto-soft`, `VICTORY_POOL_SMALL=1`, and `VICTORY_REFLEX=on`.
+
+### Optional NVIDIA Driver Tip (Smoother 1% Lows)
+In **NVIDIA Profile Inspector**, create a profile for `victory.exe` and set D3D12 Shader Heap Size (`0x001abc0f`) to `0x40000000` (**1 GiB** on 8 GB cards, or `0x80000000` / 2 GiB on 12+ GB cards) to reduce shader-eviction stutters while streaming new areas.
 
 ## Recommended settings
 
