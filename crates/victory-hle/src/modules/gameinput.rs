@@ -129,22 +129,22 @@ trait Source: Send {
 /// function: virtual keys, 0 for none; 0x01, 0x02, 0x04, 0x05 and 0x06 are
 /// the mouse's left, right, middle and side buttons).
 const FUNCTIONS: [(&str, Does, [u8; 2]); 24] = [
-    ("menu", Does::Button(MENU), [0x1B, 0]),
-    ("view", Does::Button(VIEW), [0x09, 0]),
-    ("a", Does::Button(A), [0x0D, 0x20]),
-    ("b", Does::Button(B), [0x08, 0]),
-    ("x", Does::Button(X), [b'X', 0]),
-    ("y", Does::Button(Y), [b'Y', 0]),
+    ("menu", Does::Button(MENU), [0x1B, b'P']),
+    ("view", Does::Button(VIEW), [b'V', 0]),
+    ("a", Does::Button(A), [0x10, 0x0D]),
+    ("b", Does::Button(B), [b'R', 0x08]),
+    ("x", Does::Button(X), [0x20, 0]),
+    ("y", Does::Button(Y), [b'F', 0]),
     ("up", Does::Button(UP), [0x26, 0]),
     ("down", Does::Button(DOWN), [0x28, 0]),
     ("left", Does::Button(LEFT), [0x25, 0]),
-    ("right", Does::Button(RIGHT), [0x27, 0]),
-    ("lb", Does::Button(LEFT_SHOULDER), [b'Q', 0]),
-    ("rb", Does::Button(RIGHT_SHOULDER), [b'E', 0]),
-    ("ls", Does::Button(LEFT_STICK), [b'F', 0x10]),
-    ("rs", Does::Button(RIGHT_STICK), [b'H', 0x04]),
-    ("lt", Does::LeftTrigger, [b'Z', 0x02]),
-    ("rt", Does::RightTrigger, [b'C', 0x01]),
+    ("right", Does::Button(RIGHT), [b'E', 0x27]),
+    ("lb", Does::Button(LEFT_SHOULDER), [0x09, 0]),
+    ("rb", Does::Button(RIGHT_SHOULDER), [b'Q', 0]),
+    ("ls", Does::Button(LEFT_STICK), [0x11, 0]),
+    ("rs", Does::Button(RIGHT_STICK), [b'C', 0x04]),
+    ("lt", Does::LeftTrigger, [0x02, 0]),
+    ("rt", Does::RightTrigger, [0x01, 0]),
     ("move_up", Does::Left(0, 1), [b'W', 0]),
     ("move_down", Does::Left(0, -1), [b'S', 0]),
     ("move_left", Does::Left(-1, 0), [b'A', 0]),
@@ -200,9 +200,9 @@ impl Default for Controls {
             mouse: true,
             sensitivity: 1.0,
             invert_y: false,
-            deadzone: 0.2,
-            curve: 1.0,
-            full_at: 1200.0,
+            deadzone: 0.14,
+            curve: 1.55,
+            full_at: 2200.0,
         }
     }
 }
@@ -343,8 +343,10 @@ fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
     (pad.left_x, pad.left_y) = (clamp(pad.left_x), clamp(pad.left_y));
     (pad.right_x, pad.right_y) = (clamp(pad.right_x), clamp(pad.right_y));
     // The mouse's stick where it is pushed further than the keys'.
+    // When aiming (left trigger held), scale mouse deflection down for precision aiming.
     if mouse.x.hypot(mouse.y) > pad.right_x.hypot(pad.right_y) {
-        (pad.right_x, pad.right_y) = (mouse.x, mouse.y);
+        let aim_scale = if pad.left_trigger > 0.5 { 0.55 } else { 1.0 };
+        (pad.right_x, pad.right_y) = (mouse.x * aim_scale, mouse.y * aim_scale);
     }
     pad
 }
@@ -707,7 +709,23 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback_with(&keys, mouse, c), merged);
+            let mut kbm = fallback_with(&keys, mouse, c);
+            let mut pad_only = PadState::default();
+            for p in pads.into_iter().flatten() {
+                pad_only = merged(pad_only, p);
+            }
+            // Auto-switch: if physical controller right stick or buttons are active,
+            // suppress mouse right-stick so mouse vibration never fights the controller.
+            let pad_active = pad_only.buttons != 0
+                || pad_only.left_trigger > 0.1
+                || pad_only.right_trigger > 0.1
+                || pad_only.left_x.hypot(pad_only.left_y) > 0.15
+                || pad_only.right_x.hypot(pad_only.right_y) > 0.15;
+            if pad_active {
+                kbm.right_x = 0.0;
+                kbm.right_y = 0.0;
+            }
+            let pad = merged(kbm, pad_only);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
