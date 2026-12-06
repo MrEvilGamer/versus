@@ -1337,15 +1337,49 @@ impl Lanes {
 
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// has room for it (or nothing else holds any). With `VICTORY_DSTORAGE_NO_HOL=1`
+    /// (ported from gamingwithhomie/larp #526, GPL-3.0-or-later), if the winning
+    /// lane's front request exceeds remaining staging, scans other eligible
+    /// non-empty lanes for one whose front request fits so ready reads aren't
+    /// head-of-line blocked.
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
+        static NO_HOL: OnceLock<bool> = OnceLock::new();
+        let no_hol = *NO_HOL.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_NO_HOL").is_some_and(|v| v == "1"));
+        let id = if no_hol {
+            let mut any_busy = false;
+            let chosen = self
+                .lanes
+                .iter()
+                .filter_map(|(&id, l)| {
+                    let &(seq, Read { request, .. }) = l.reads.front()?;
+                    any_busy = true;
+                    let fits = self.staged == 0
+                        || self.staged.saturating_add(staging_bytes(&request)) <= self.staging;
+                    fits.then_some((self.clock[l.class], l.class, l.clock, seq, id))
+                })
+                .min()
+                .map(|(_, _, _, _, id)| id);
+            match chosen {
+                Some(id) => id,
+                None => {
+                    if any_busy {
+                        self.starved = true;
+                        self.refused += 1;
+                    }
+                    return None;
+                }
+            }
+        } else {
+            let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
+            let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+            let (_, _, id) = busy()
+                .filter(|(_, l)| l.class == class)
+                .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+                .min()?;
+            id
+        };
         let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
         let &(seq, Read { request, note }) = lane.reads.front()?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
