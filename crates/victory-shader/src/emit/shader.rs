@@ -987,6 +987,11 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        static JOIN_EDGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *JOIN_EDGES.get_or_init(|| std::env::var_os("VICTORY_JOIN_EDGES").is_some_and(|v| v == "1")) {
+            self.m.skip_empty_edges();
+        }
+
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
