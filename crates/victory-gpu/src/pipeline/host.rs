@@ -672,21 +672,46 @@ impl HostPipeline {
                 BytecodeLength: bytes.len(),
             })
         };
-        if compute.is_some() {
-            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                // SAFETY: a borrowed pointer the description never releases.
-                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                CS: code(0),
-                ..Default::default()
+        if let Some(cs) = compute {
+            let original = dxil(0).unwrap_or_default();
+            let make_compute = |bytes: &[u8]| {
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    // SAFETY: a borrowed pointer the description never releases.
+                    pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    },
+                    ..Default::default()
+                };
+                let name = super::library::name("compute", &root_blob, &[bytes], "");
+                super::library::pipeline(
+                    &name,
+                    // SAFETY: the description points at live data.
+                    |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
+                    // SAFETY: as above.
+                    || unsafe { host.device.CreateComputePipelineState(&desc) },
+                )
             };
-            let name = super::library::name("compute", &root_blob, &[dxil(0).unwrap_or_default()], "");
-            let made = super::library::pipeline(
-                &name,
-                // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateComputePipelineState(&desc) },
-            );
+            // `VICTORY_SHADER_REPLACE=<dir>` (off by default; inspired by gamingwithhomie/larp):
+            // if `<dir>/<hash>.compute.dxil` exists, try it and fall back cleanly on mismatch.
+            static REPLACE_DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+            let replace_bytes = REPLACE_DIR
+                .get_or_init(|| {
+                    std::env::var_os("VICTORY_SHADER_REPLACE")
+                        .filter(|v| !v.is_empty())
+                        .map(std::path::PathBuf::from)
+                })
+                .as_ref()
+                .and_then(|dir| std::fs::read(dir.join(format!("{}.compute.dxil", cs.hash))).ok());
+            let made = if let Some(ref repl) = replace_bytes {
+                make_compute(repl).or_else(|error| {
+                    tracing::warn!(hash = %cs.hash, %error, "VICTORY_SHADER_REPLACE refused, falling back to translated shader");
+                    make_compute(original)
+                })
+            } else {
+                make_compute(original)
+            };
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
