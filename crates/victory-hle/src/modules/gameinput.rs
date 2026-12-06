@@ -200,9 +200,9 @@ impl Default for Controls {
             mouse: true,
             sensitivity: 1.0,
             invert_y: false,
-            deadzone: 0.14,
-            curve: 1.55,
-            full_at: 2200.0,
+            deadzone: 0.24,
+            curve: 1.0,
+            full_at: 800.0,
         }
     }
 }
@@ -343,10 +343,8 @@ fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
     (pad.left_x, pad.left_y) = (clamp(pad.left_x), clamp(pad.left_y));
     (pad.right_x, pad.right_y) = (clamp(pad.right_x), clamp(pad.right_y));
     // The mouse's stick where it is pushed further than the keys'.
-    // When aiming (left trigger held), scale mouse deflection down for precision aiming.
     if mouse.x.hypot(mouse.y) > pad.right_x.hypot(pad.right_y) {
-        let aim_scale = if pad.left_trigger > 0.5 { 0.55 } else { 1.0 };
-        (pad.right_x, pad.right_y) = (mouse.x * aim_scale, mouse.y * aim_scale);
+        (pad.right_x, pad.right_y) = (mouse.x, mouse.y);
     }
     pad
 }
@@ -1420,7 +1418,7 @@ mod host {
         /// Slots last reported empty by XInput and the deadline to probe them again.
         empty_until: [Option<Instant>; PADS],
         /// The mouse's velocity (counts a second) and when it was last read.
-        mouse: (f32, f32, Option<Instant>),
+        mouse: (f32, f32, Option<Instant>, Option<Instant>),
         /// Sony pads on raw HID, in the slots XInput leaves free.
         hid: hid::devices::Pads,
         /// The slots XInput had a pad in at its last look.
@@ -1528,6 +1526,7 @@ mod host {
             if !focused() {
                 self.mouse.0 = 0.0;
                 self.mouse.1 = 0.0;
+                self.mouse.3 = None;
                 return Mouse::default();
             }
             let buttons = [0x01_u8, 0x02, 0x04, 0x05, 0x06]
@@ -1538,10 +1537,20 @@ mod host {
             if !c.mouse {
                 return Mouse { buttons, ..Default::default() };
             }
-            // Smoothed over about 25 ms: the title reads the pad once a frame.
-            let a = (dt / 0.025).min(1.0);
-            self.mouse.0 += (dx as f32 / dt - self.mouse.0) * a;
-            self.mouse.1 += (dy as f32 / dt - self.mouse.1) * a;
+            if dx != 0 || dy != 0 {
+                self.mouse.3 = Some(now);
+            }
+            // Snap to zero 40 ms after mouse motion stops so aim never coasts.
+            if self.mouse.3.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(40)) {
+                self.mouse.0 = 0.0;
+                self.mouse.1 = 0.0;
+                return Mouse { buttons, x: 0.0, y: 0.0 };
+            }
+            // Exponential smoothing (~20 ms tau) for responsive PC-like look/aim.
+            let dt_s = dt.clamp(0.001, 0.05);
+            let weight = 1.0 - (-dt_s / 0.020).exp();
+            self.mouse.0 += (dx as f32 / dt_s - self.mouse.0) * weight;
+            self.mouse.1 += (dy as f32 / dt_s - self.mouse.1) * weight;
             let (x, y) = mouse_stick(self.mouse.0, self.mouse.1, c);
             Mouse { buttons, x, y }
         }

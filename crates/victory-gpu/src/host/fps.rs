@@ -31,14 +31,18 @@ const fn glyph(c: u8) -> [u8; 7] {
         b'8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
         b'9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
         b'A' => [0b00100, 0b01010, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001],
+        b'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
         b'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
         b'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
         b'G' => [0b01111, 0b10000, 0b10000, 0b10011, 0b10001, 0b10001, 0b01111],
         b'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
         b'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        b'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
         b'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
         b'N' => [0b10001, 0b11001, 0b11001, 0b10101, 0b10011, 0b10011, 0b10001],
+        b'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
         b'.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        b'/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
         b'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
         b'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
         b'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
@@ -203,6 +207,253 @@ pub(super) struct Overlay {
     /// draws later (they were forgotten, four leaked at every change).
     retired: Vec<(u64, Buffers)>,
     draws: u64,
+    banner: ProgressBanner,
+}
+
+/// Top-center pipeline/shader compilation progress banner (on by default; set
+/// `VICTORY_PRECOMPILE_UI=0` to hide).
+struct ProgressBanner {
+    batch_from: u64,
+    last_state: Option<(u64, u64)>,
+    buffers: Option<Buffers>,
+    retired: Vec<(u64, Buffers)>,
+    failed: bool,
+}
+
+const BANNER_COLS: u32 = 36;
+const BANNER_RIM: u32 = 4;
+const BANNER_BAR_H: u32 = 4;
+const BANNER_GAP: u32 = 3;
+
+fn banner_size(scale: u32) -> (u32, u32) {
+    (
+        (BANNER_COLS * CELL.0 + 2 * BANNER_RIM) * scale,
+        (CELL.1 + BANNER_GAP + BANNER_BAR_H + 2 * BANNER_RIM) * scale,
+    )
+}
+
+fn precompile_ui_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRECOMPILE_UI").is_none_or(|v| v != "0"))
+}
+
+fn banner_pixel(format: DXGI_FORMAT, r: u8, g: u8, b: u8) -> Option<[u8; 8]> {
+    let mut out = [0u8; 8];
+    match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM => {
+            out[..4].copy_from_slice(&[r, g, b, 0xFF]);
+        }
+        DXGI_FORMAT_B8G8R8A8_UNORM => {
+            out[..4].copy_from_slice(&[b, g, r, 0xFF]);
+        }
+        DXGI_FORMAT_R10G10B10A2_UNORM => {
+            let v: u32 = (u32::from(r) << 2)
+                | ((u32::from(g) << 2) << 10)
+                | ((u32::from(b) << 2) << 20)
+                | (3 << 30);
+            out[..4].copy_from_slice(&v.to_le_bytes());
+        }
+        DXGI_FORMAT_R16G16B16A16_FLOAT => {
+            let f16 = |c: u8| -> [u8; 2] {
+                let f = f32::from(c) / 255.0;
+                // Simple f32->f16 for [0.0, 1.0]
+                if f <= 0.0 {
+                    return [0, 0];
+                }
+                let bits = f.to_bits();
+                let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+                let mant = (bits >> 13) & 0x3FF;
+                let h = if exp <= 0 { 0u16 } else { ((exp as u16) << 10) | (mant as u16) };
+                h.to_le_bytes()
+            };
+            out[0..2].copy_from_slice(&f16(r));
+            out[2..4].copy_from_slice(&f16(g));
+            out[4..6].copy_from_slice(&f16(b));
+            out[6..8].copy_from_slice(&0x3C00u16.to_le_bytes());
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn paint_banner(made: u64, total: u64, scale: u32, format: DXGI_FORMAT, pitch: usize) -> Option<Vec<u8>> {
+    let pixel_bytes = colours(format)?[0].len();
+    let bg = banner_pixel(format, 14, 17, 24)?;
+    let border = banner_pixel(format, 58, 70, 92)?;
+    let text_col = banner_pixel(format, 245, 248, 255)?;
+    let track = banner_pixel(format, 38, 46, 62)?;
+    let fill = banner_pixel(format, 120, 170, 255)?;
+
+    let (width, height) = banner_size(scale);
+    let logical_w = width / scale;
+    let logical_h = height / scale;
+    let count = format!("{made} / {total}");
+    let title = "COMPILING PIPELINES";
+    let pad = (BANNER_COLS as usize).saturating_sub(title.len() + count.len());
+    let line = format!("{title}{:pad$}{count}", "");
+
+    let bar_x0 = BANNER_RIM;
+    let bar_x1 = logical_w - BANNER_RIM;
+    let bar_w = bar_x1.saturating_sub(bar_x0);
+    let bar_y0 = BANNER_RIM + CELL.1 + BANNER_GAP;
+    let bar_y1 = bar_y0 + BANNER_BAR_H;
+    let filled_w = if total == 0 {
+        bar_w
+    } else {
+        ((made.min(total) * u64::from(bar_w)) / total) as u32
+    };
+
+    let mut out = vec![0u8; pitch * height as usize];
+    for y in 0..logical_h {
+        for x in 0..logical_w {
+            let color = if x == 0 || y == 0 || x + 1 == logical_w || y + 1 == logical_h {
+                &border[..pixel_bytes]
+            } else if y >= bar_y0 && y < bar_y1 && x >= bar_x0 && x < bar_x1 {
+                if x - bar_x0 < filled_w {
+                    &fill[..pixel_bytes]
+                } else {
+                    &track[..pixel_bytes]
+                }
+            } else {
+                let lit = match (x.checked_sub(BANNER_RIM), y.checked_sub(BANNER_RIM)) {
+                    (Some(gx), Some(gy))
+                        if gx % CELL.0 < GLYPH.0 && gy < GLYPH.1 && gx / CELL.0 < BANNER_COLS =>
+                    {
+                        line.as_bytes()
+                            .get((gx / CELL.0) as usize)
+                            .is_some_and(|c| {
+                                (glyph(c.to_ascii_uppercase())[gy as usize]
+                                    >> (GLYPH.0 - 1 - gx % CELL.0))
+                                    & 1
+                                    != 0
+                            })
+                    }
+                    _ => false,
+                };
+                if lit { &text_col[..pixel_bytes] } else { &bg[..pixel_bytes] }
+            };
+            let row = pitch * (y * scale) as usize;
+            for sy in 0..scale as usize {
+                for sx in 0..scale as usize {
+                    let at = row + sy * pitch + ((x * scale) as usize + sx) * pixel_bytes;
+                    out[at..at + pixel_bytes].copy_from_slice(color);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+impl ProgressBanner {
+    fn new() -> Self {
+        Self {
+            batch_from: 0,
+            last_state: None,
+            buffers: None,
+            retired: Vec::new(),
+            failed: false,
+        }
+    }
+
+    fn draw(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        back: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+        draws: u64,
+    ) {
+        if self.failed || !precompile_ui_on() {
+            return;
+        }
+        self.retired.retain(|(at, _)| draws < at + RETIRE_AFTER);
+        #[cfg(windows)]
+        let (made_total, waiting) = (crate::pipeline::made(), crate::pipeline::making());
+        #[cfg(not(windows))]
+        let (made_total, waiting) = (0u64, 0u64);
+        if waiting == 0 {
+            self.batch_from = made_total;
+            self.last_state = None;
+            return;
+        }
+        let made = made_total.saturating_sub(self.batch_from);
+        let total = made + waiting;
+        // Avoid single-shader flicker during normal gameplay.
+        if total < 4 && self.last_state.is_none() {
+            return;
+        }
+        let scale = scale(height);
+        let (bw, bh) = banner_size(scale);
+        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+            if let Some(old) = self.buffers.take() {
+                self.retired.push((draws, old));
+            }
+            let Some(pixel_bytes) = colours(format).map(|c| c[0].len() as u32) else {
+                self.failed = true;
+                return;
+            };
+            let pitch = (bw * pixel_bytes).next_multiple_of(256);
+            let bytes = u64::from(pitch) * u64::from(bh);
+            let Some(uploads) = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>() else {
+                self.failed = true;
+                return;
+            };
+            self.buffers = Some(Buffers { format, scale, pitch, uploads, turn: 0 });
+            self.last_state = None;
+        }
+        let Some(buffers) = &mut self.buffers else {
+            return;
+        };
+        if self.last_state != Some((made, total)) {
+            if let Some(picture) = paint_banner(made, total, scale, format, buffers.pitch as usize) {
+                buffers.turn = (buffers.turn + 1) % UPLOADS;
+                // SAFETY: this upload slot is not used by the GPU after its rotation.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        picture.as_ptr(),
+                        buffers.uploads[buffers.turn].1,
+                        picture.len(),
+                    );
+                }
+                self.last_state = Some((made, total));
+            }
+        }
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(&buffers.uploads[buffers.turn].0) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: format,
+                        Width: bw,
+                        Height: bh,
+                        Depth: 1,
+                        RowPitch: buffers.pitch,
+                    },
+                },
+            },
+        };
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(back) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let part = D3D12_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: bw.min(width),
+            bottom: bh.min(height),
+            back: 1,
+        };
+        let x = width.saturating_sub(bw) / 2;
+        let y = (8 * scale).min(height.saturating_sub(bh));
+        unsafe {
+            list.list.CopyTextureRegion(&to, x, y, 0, &from, Some(&part));
+        }
+    }
 }
 
 /// Draws after which buffers of an earlier format or scale are let go: more
@@ -230,6 +481,7 @@ impl Overlay {
             failed: false,
             retired: Vec::new(),
             draws: 0,
+            banner: ProgressBanner::new(),
         }
     }
 
@@ -280,11 +532,12 @@ impl Overlay {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
+        self.draws += 1;
+        let now = self.draws;
+        self.banner.draw(host, list, back, (width, height), format, now);
         if self.failed || !on() {
             return;
         }
-        self.draws += 1;
-        let now = self.draws;
         self.retired.retain(|(at, _)| now < at + RETIRE_AFTER);
         let scale = scale(height);
         if self
