@@ -1290,13 +1290,13 @@ fn sweep() {
 /// Sweeps shader-visible descriptor slots whose `VIEWS` table entry has ended
 /// (`descriptor::forget`), only when no GPU flights are in flight (`!behind`)
 /// so no submitted command list can observe a nulled slot or released resource.
-fn sweep_ended_views(behind: bool, now: u64) {
+fn sweep_ended_views(flying: bool, now: u64) {
     static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static LAST_ENDED_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ended_now = crate::descriptor::ended_count();
     let last_ended = LAST_ENDED.load(Ordering::Relaxed);
     let last_ms = LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed);
-    if should_sweep_ended_views(behind, ended_now, last_ended, now, last_ms) {
+    if should_sweep_ended_views(flying, ended_now, last_ended, now, last_ms) {
         LAST_ENDED.store(ended_now, Ordering::Relaxed);
         LAST_ENDED_SWEEP_MS.store(now, Ordering::Relaxed);
         let ended_n = crate::descriptor::unmake_ended_views();
@@ -1306,8 +1306,8 @@ fn sweep_ended_views(behind: bool, now: u64) {
     }
 }
 
-fn should_sweep_ended_views(behind: bool, ended_now: u64, last_ended: u64, now_ms: u64, last_ms: u64) -> bool {
-    !behind && ended_now > last_ended && (ended_now >= last_ended + 32 || now_ms >= last_ms + 5000)
+fn should_sweep_ended_views(flying: bool, ended_now: u64, last_ended: u64, now_ms: u64, last_ms: u64) -> bool {
+    !flying && ended_now > last_ended && (ended_now >= last_ended + 32 || now_ms >= last_ms + 5000)
 }
 
 #[cfg(test)]
@@ -1316,8 +1316,12 @@ mod ended_views_sweep_tests {
 
     #[test]
     fn ended_views_sweep_respects_no_flight_gate_and_thresholds() {
-        // Never sweep while flights are in the air (`behind == true`), even past thresholds.
-        assert!(!should_sweep_ended_views(true, 100, 0, 10_000, 0));
+        // Gate directly on `!flying`: even if `late == false` (so `behind = late && flying`
+        // would be false), `flying == true` must still block sweeping.
+        for (late, flying) in [(false, true), (true, true)] {
+            let _behind = late && flying;
+            assert!(!should_sweep_ended_views(flying, 100, 0, 10_000, 0));
+        }
 
         // No new ended views -> skip.
         assert!(!should_sweep_ended_views(false, 10, 10, 10_000, 0));
@@ -10970,7 +10974,7 @@ impl Host {
             && let Some(_guard) = try_enter_sweep(&SWEEPING)
         {
             sweep();
-            sweep_ended_views(behind, now);
+            sweep_ended_views(flying(), now);
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
     }
