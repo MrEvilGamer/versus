@@ -1299,7 +1299,7 @@ fn sweep_ended_views(flying: bool, now: u64) {
     if should_sweep_ended_views(flying, ended_now, last_ended, now, last_ms) {
         LAST_ENDED.store(ended_now, Ordering::Relaxed);
         LAST_ENDED_SWEEP_MS.store(now, Ordering::Relaxed);
-        let ended_n = crate::descriptor::unmake_ended_views();
+        let ended_n = crate::descriptor::unmake_ended_views(last_ended, ended_now);
         if ended_n > 0 {
             tracing::debug!(unmade_ended_slots = ended_n, "descriptor: unmade slots for ended views");
         }
