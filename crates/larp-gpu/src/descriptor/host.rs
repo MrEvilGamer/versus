@@ -1236,39 +1236,6 @@ impl HostHeap {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
     }
 
-    /// Unmakes any shader-visible descriptor slot holding a host resource
-    /// placed in a superseded alias pool heap (`1 <= placement < before`), so
-    /// stale descriptor slots cannot pin an old ~600 MB alias pool heap in VRAM.
-    pub(crate) fn unmake_stale_pool(&self, before: u64) -> usize {
-        let mut stale_indices = Vec::new();
-        for (i, slot) in self.kept.iter().enumerate() {
-            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(res) = guard.as_ref() {
-                let p = crate::poolheap::resource_placement(res);
-                if p != 0 && p < before {
-                    stale_indices.push(i as u32);
-                }
-            }
-        }
-        let mut count = 0;
-        for index in stale_indices {
-            let _stripe = self.made_locks[self.stripes.at(index)]
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let still_stale = self
-                .kept
-                .get(index as usize)
-                .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(crate::poolheap::resource_placement))
-                .is_some_and(|p| p != 0 && p < before);
-            if still_stale {
-                self.unmake(index);
-                count += 1;
-            }
-        }
-        count
-    }
-
     /// Unmakes any shader-visible descriptor slot whose view table entry has
     /// ended (`descriptor::forget`, because its title `Resource` was released),
     /// so released committed textures and buffers cannot stay pinned in VRAM.
