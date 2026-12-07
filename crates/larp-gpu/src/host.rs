@@ -1293,14 +1293,10 @@ fn sweep() {
 fn sweep_ended_views(behind: bool, now: u64) {
     static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static LAST_ENDED_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if !should_sweep_ended_views(behind, now, LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed)) {
-        return;
-    }
     let ended_now = crate::descriptor::ended_count();
     let last_ended = LAST_ENDED.load(Ordering::Relaxed);
-    if ended_now > last_ended
-        && (ended_now >= last_ended + 32 || now >= LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed) + 5000)
-    {
+    let last_ms = LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed);
+    if should_sweep_ended_views(behind, ended_now, last_ended, now, last_ms) {
         LAST_ENDED.store(ended_now, Ordering::Relaxed);
         LAST_ENDED_SWEEP_MS.store(now, Ordering::Relaxed);
         let ended_n = crate::descriptor::unmake_ended_views();
@@ -1310,8 +1306,31 @@ fn sweep_ended_views(behind: bool, now: u64) {
     }
 }
 
-fn should_sweep_ended_views(behind: bool, now: u64, last_ms: u64) -> bool {
-    !behind && now >= last_ms
+fn should_sweep_ended_views(behind: bool, ended_now: u64, last_ended: u64, now_ms: u64, last_ms: u64) -> bool {
+    !behind && ended_now > last_ended && (ended_now >= last_ended + 32 || now_ms >= last_ms + 5000)
+}
+
+#[cfg(test)]
+mod ended_views_sweep_tests {
+    use super::should_sweep_ended_views;
+
+    #[test]
+    fn ended_views_sweep_respects_no_flight_gate_and_thresholds() {
+        // Never sweep while flights are in the air (`behind == true`), even past thresholds.
+        assert!(!should_sweep_ended_views(true, 100, 0, 10_000, 0));
+
+        // No new ended views -> skip.
+        assert!(!should_sweep_ended_views(false, 10, 10, 10_000, 0));
+
+        // Under both 32-entry and 5s thresholds -> skip.
+        assert!(!should_sweep_ended_views(false, 41, 10, 5_999, 1_000));
+
+        // >= 32 ended views -> sweep immediately even before 5s.
+        assert!(should_sweep_ended_views(false, 42, 10, 1_500, 1_000));
+
+        // >= 5s elapsed with >= 1 ended view -> sweep.
+        assert!(should_sweep_ended_views(false, 11, 10, 6_000, 1_000));
+    }
 }
 
 /// The number of the last submission finished (waited for, or landed).
