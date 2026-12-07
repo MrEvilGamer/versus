@@ -1288,7 +1288,7 @@ fn sweep() {
 }
 
 /// Sweeps shader-visible descriptor slots whose `VIEWS` table entry has ended
-/// (`descriptor::forget`), only when no GPU flights are in flight (`!behind`)
+/// (`descriptor::forget`), only when no GPU flights are in flight (`!flying`)
 /// so no submitted command list can observe a nulled slot or released resource.
 fn sweep_ended_views(flying: bool, now: u64) {
     static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1332,7 +1332,9 @@ mod ended_views_sweep_tests {
         // >= 32 ended views -> sweep immediately even before 5s.
         assert!(should_sweep_ended_views(false, 42, 10, 1_500, 1_000));
 
-        // >= 5s elapsed with >= 1 ended view -> sweep.
+        // >= 5s elapsed is a no-flight retry interval only: still blocked while `flying == true`.
+        assert!(!should_sweep_ended_views(true, 11, 10, 6_000, 1_000));
+        // >= 5s elapsed with >= 1 ended view and `!flying` -> sweep.
         assert!(should_sweep_ended_views(false, 11, 10, 6_000, 1_000));
     }
 }
