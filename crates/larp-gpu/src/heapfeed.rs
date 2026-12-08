@@ -699,6 +699,28 @@ fn gap_fillable(
     .then_some(gap)
 }
 
+/// The gap before a copy, cut only where it can be one copy with both
+/// neighbours: [`gap_fillable`]'s, and nothing when upload memory was made for
+/// the copy after it (`made`). A cut from made is a new arena, or a buffer of
+/// its own, never continuing the copy queued last ([`gap_continues`]); and
+/// made spent on a gap that is then given back would be dropped here, under
+/// the feed's lock, for nothing.
+fn gap_to_cut(
+    made: bool,
+    last_arena: Option<usize>,
+    last: usize,
+    at: usize,
+    piece_len: u64,
+    start: usize,
+    end: usize,
+    own: &[(usize, usize)],
+) -> Option<usize> {
+    if made {
+        return None;
+    }
+    gap_fillable(last_arena, last, at, piece_len, start, end, own)
+}
+
 /// Whether a gap piece of `gap_len` bytes, cut at `gap_offset` of
 /// `gap_arena`, is one copy with the piece cut next at `offset` of `arena`:
 /// from the same arena buffer, the gap's cut ending where the next begins.
@@ -931,7 +953,9 @@ impl Feed {
         let mut gap: Option<(usize, Piece)> = None;
         if let Some(last) = self.queued.last() {
             let last_end = start + last.at as usize + last.len as usize;
-            if let Some(gap_len) = gap_fillable(last.arena, last_end, from, len, start, end, &self.cards_own) {
+            if let Some(gap_len) =
+                gap_to_cut(made.is_some(), last.arena, last_end, from, len, start, end, &self.cards_own)
+            {
                 gap = Some((last_end, self.staging.cut_from(gap_len as u64, made)?));
             }
         }
@@ -3357,6 +3381,23 @@ mod tests {
         let gap_offset = 0x120;
         assert!(gap_continues(last_arena, last_offset, last_len, Some(0), gap_offset));
         assert!(gap_joins(Some(0), gap_offset, gap_len, Some(0), gap_offset + gap_len));
+    }
+
+    #[test]
+    fn a_made_buffer_is_held_for_the_piece_and_never_cut_for_a_gap() {
+        let (start, end) = (0x1000, 0x10000);
+        // An aligned gap inside the heap, after an arena copy: cut when there
+        // is no made buffer (a rollover cut is given back if it does not join).
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, 0x100, start, end, &[]), Some(0x1000));
+        assert_eq!(gap_to_cut(false, Some(0), 0x1000, 0x2000, 0x100, start, end, &[]), Some(0x1000));
+        // With upload memory made for the copy after it, the gap is not cut:
+        // the cut would come from made (a new arena, or one of its own), never
+        // continuing the copy queued last, and made would be spent on a gap
+        // then given back.
+        assert_eq!(gap_to_cut(true, Some(0), 0x1000, 0x2000, 0x100, start, end, &[]), None);
+        // Whatever the gap: made is never cut for it.
+        assert_eq!(gap_to_cut(true, None, 0x1000, 0x2000, 0x100, start, end, &[]), None);
+        assert_eq!(gap_to_cut(true, Some(0), 0x1000, 0x1011, 0x100, start, end, &[]), None);
     }
 
     #[test]
