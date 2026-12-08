@@ -670,16 +670,33 @@ fn pad_fillable(len: u64, to: usize, end: usize, own: &[(usize, usize)]) -> Opti
     (pad_end <= end && disjoint(to, pad_end, own)).then_some(pad)
 }
 
-/// The gap `[last, at)` before a copy at title address `at` of the fed heap
-/// `[start, end)`: filled when it is at most [`GAP_MOST`] bytes, inside the
-/// heap, and outside the ranges the card alone writes `own`. Filling it makes
-/// the copy continue the one queued before it.
-fn gap_fillable(last: usize, at: usize, start: usize, end: usize, own: &[(usize, usize)]) -> Option<usize> {
-    if at <= last {
+/// The gap `[last, at)` before a copy of `piece_len` bytes at title address
+/// `at` of the fed heap `[start, end)`: filled when it is at most
+/// [`GAP_MOST`] bytes, inside the heap, outside the ranges the card alone
+/// writes `own`, and only where filling it makes one copy of both neighbours:
+/// the copy before it from a staging arena `last_arena`, and the copy after it
+/// not a buffer of its own ([`Staging::from_arena`]). Its length must also be
+/// the whole of its cut ([`Staging::piece`]): a shorter cut's pad would lie
+/// over the next copy's destination, and the cut would be wasted.
+fn gap_fillable(
+    last_arena: Option<usize>,
+    last: usize,
+    at: usize,
+    piece_len: u64,
+    start: usize,
+    end: usize,
+    own: &[(usize, usize)],
+) -> Option<usize> {
+    if at <= last || last_arena.is_none() || !Staging::from_arena(piece_len) {
         return None;
     }
     let gap = at - last;
-    (gap <= GAP_MOST && last >= start && at <= end && disjoint(last, at, own)).then_some(gap)
+    (Staging::piece(gap as u64) == gap as u64
+        && gap <= GAP_MOST
+        && last >= start
+        && at <= end
+        && disjoint(last, at, own))
+    .then_some(gap)
 }
 
 /// Whether a gap piece of `gap_len` bytes, cut at `gap_offset` of
@@ -689,6 +706,23 @@ fn gap_fillable(last: usize, at: usize, start: usize, end: usize, own: &[(usize,
 /// pad would lie over the next piece's destination.
 fn gap_joins(gap_arena: Option<usize>, gap_offset: u64, gap_len: u64, arena: Option<usize>, offset: u64) -> bool {
     gap_arena.is_some() && gap_arena == arena && gap_offset.checked_add(gap_len) == Some(offset)
+}
+
+/// Whether a gap piece of `gap_len` bytes, cut at `gap_offset` of
+/// `gap_arena`, continues the copy queued last (`last_arena`, `last_offset`,
+/// `last_len`): from the same arena buffer, the gap's cut beginning where that
+/// copy's ends. A gap that does not is no copy with it (a rollover, or a pad
+/// of the last cut left unqueued): filling it would only add a copy.
+fn gap_continues(
+    last_arena: Option<usize>,
+    last_offset: u64,
+    last_len: u64,
+    gap_arena: Option<usize>,
+    gap_offset: u64,
+) -> bool {
+    gap_arena.is_some()
+        && gap_arena == last_arena
+        && last_offset.checked_add(last_len) == Some(gap_offset)
 }
 
 impl Feed {
@@ -892,11 +926,12 @@ impl Feed {
         let end = self.heap.as_ref().map_or(to, |h| h.end);
         // The gap before this copy is cut first, so that its upload and its
         // destination both continue the copy queued before it: kept only if
-        // the announced piece's cut then joins it ([`gap_joins`]).
+        // the announced piece's cut then joins it ([`gap_joins`]) and it
+        // continues that copy ([`gap_continues`]).
         let mut gap: Option<(usize, Piece)> = None;
         if let Some(last) = self.queued.last() {
             let last_end = start + last.at as usize + last.len as usize;
-            if let Some(gap_len) = gap_fillable(last_end, from, start, end, &self.cards_own) {
+            if let Some(gap_len) = gap_fillable(last.arena, last_end, from, len, start, end, &self.cards_own) {
                 gap = Some((last_end, self.staging.cut_from(gap_len as u64, made)?));
             }
         }
@@ -913,11 +948,15 @@ impl Feed {
         };
         let Piece { buffer, offset, data, arena } = piece;
         if let Some((last_end, gap)) = gap {
-            if gap_joins(gap.arena, gap.offset, (from - last_end) as u64, arena, offset) {
+            let continues = self
+                .queued
+                .last()
+                .is_some_and(|last| gap_continues(last.arena, last.offset, last.len, gap.arena, gap.offset));
+            if continues && gap_joins(gap.arena, gap.offset, (from - last_end) as u64, arena, offset) {
                 self.queue_piece(start, last_end, from, None, gap.buffer, gap.offset, gap.data, gap.arena);
             } else {
-                // Not one copy with the announced piece: the cut is given
-                // back, nothing of it queued.
+                // Not one copy with both neighbours: the cut is given back,
+                // nothing of it queued.
                 self.staging.taken(gap.arena, 0);
             }
         }
@@ -3147,19 +3186,29 @@ mod tests {
     }
 
     #[test]
-    fn gap_fill_only_small_inside_the_heap_and_outside_the_card_own() {
+    fn gap_fill_only_aligned_arena_backed_small_gaps_inside_the_heap_and_outside_the_card_own() {
         let (start, end) = (0x1000, 0x10000);
         // 4096 bytes (the most): filled; one more: not.
-        assert_eq!(gap_fillable(0x1000, 0x2000, start, end, &[]), Some(0x1000));
-        assert_eq!(gap_fillable(0x1000, 0x2001, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, 0x100, start, end, &[]), Some(0x1000));
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2001, 0x100, start, end, &[]), None);
+        // Not on the cut's bound: its cut is longer than the gap, so the pad
+        // would lie over the next copy's destination (never filled).
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1011, 0x100, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x101F, 0x100, start, end, &[]), None);
+        // The copy before the gap is a buffer of its own: nothing to coalesce with.
+        assert_eq!(gap_fillable(None, 0x1000, 0x2000, 0x100, start, end, &[]), None);
+        // The copy after the gap is a buffer of its own (over `ARENA_PIECE_MOST`): the gap cannot join it.
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, (4 << 20) + 1, start, end, &[]), None);
+        // At `ARENA_PIECE_MOST` it is still an arena piece: filled.
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, 4 << 20, start, end, &[]), Some(0x1000));
         // Meets the card's own.
-        assert_eq!(gap_fillable(0x1000, 0x1800, start, end, &[(0x1500, 0x1600)]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1800, 0x100, start, end, &[(0x1500, 0x1600)]), None);
         // Clear of it.
-        assert_eq!(gap_fillable(0x1000, 0x1800, start, end, &[(0x1900, 0x1A00)]), Some(0x800));
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1800, 0x100, start, end, &[(0x1900, 0x1A00)]), Some(0x800));
         // Outside the heap, or nothing to fill.
-        assert_eq!(gap_fillable(0x0800, 0x1000, start, end, &[]), None);
-        assert_eq!(gap_fillable(0xFF00, 0x10010, start, end, &[]), None);
-        assert_eq!(gap_fillable(0x1000, 0x1000, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x0800, 0x1000, 0x100, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0xFF00, 0x10010, 0x100, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1000, 0x100, start, end, &[]), None);
     }
 
     #[test]
@@ -3219,13 +3268,19 @@ mod tests {
                 self.queued.push(Entry { arena: Some(0), offset, at, len: queued_len, pieces: 1 });
             }
             fn announce(&mut self, from: usize, to: usize) {
-                let last = self.queued.last().map(|e| self.start + e.at as usize + e.len as usize);
-                if let Some(last) = last
-                    && let Some(gap) = gap_fillable(last, from, self.start, self.end, &self.own)
+                let last = self
+                    .queued
+                    .last()
+                    .map(|e| (e.arena, self.start + e.at as usize + e.len as usize, e.offset, e.len));
+                if let Some((last_arena, last_end, last_offset, last_len)) = last
+                    && let Some(gap) =
+                        gap_fillable(last_arena, last_end, from, (to - from) as u64, self.start, self.end, &self.own)
                 {
                     let gap_offset = self.cut(gap as u64);
-                    if gap_joins(Some(0), gap_offset, gap as u64, Some(0), self.used) {
-                        self.queue_cut(gap_offset, (last - self.start) as u64, gap as u64, None);
+                    if gap_continues(last_arena, last_offset, last_len, Some(0), gap_offset)
+                        && gap_joins(Some(0), gap_offset, gap as u64, Some(0), self.used)
+                    {
+                        self.queue_cut(gap_offset, (last_end - self.start) as u64, gap as u64, None);
                     } else {
                         // Given back: the cut is not queued.
                         self.waiting -= 1;
@@ -3255,15 +3310,53 @@ mod tests {
 
     #[test]
     fn a_gap_that_does_not_join_is_given_back() {
-        // 25 bytes of gap: its cut is 32, so the announced piece begins past
-        // the gap's bytes: not one copy with it.
-        let gap = gap_fillable(0x1020, 0x1039, 0x1000, 0x2000, &[]).unwrap();
-        assert_eq!(gap, 0x19);
-        assert!(!gap_joins(Some(0), 0x10, gap as u64, Some(0), 0x10 + Staging::piece(gap as u64)));
+        let (start, end) = (0x1000, 0x2000);
+        // 25 bytes of gap: not on the cut's bound, so not filled at all now.
+        assert_eq!(gap_fillable(Some(0), 0x1020, 0x1039, 0x100, start, end, &[]), None);
         // 32 bytes: the cut is all of it, and the piece begins where it ends.
-        let gap = gap_fillable(0x1020, 0x1040, 0x1000, 0x2000, &[]).unwrap();
+        let gap = gap_fillable(Some(0), 0x1020, 0x1040, 0x100, start, end, &[]).unwrap();
         assert_eq!(gap, 0x20);
         assert!(gap_joins(Some(0), 0x10, gap as u64, Some(0), 0x10 + Staging::piece(gap as u64)));
+        // The announced piece rolled over into another arena: given back.
+        assert!(!gap_joins(Some(0), 0x10, gap as u64, Some(1), 0x10 + Staging::piece(gap as u64)));
+    }
+
+    #[test]
+    fn gap_continues_only_the_last_cut_of_its_arena() {
+        // The gap's cut begins where the last copy's ends.
+        assert!(gap_continues(Some(0), 0x100, 0x20, Some(0), 0x120));
+        // Another arena (a rollover).
+        assert!(!gap_continues(Some(0), 0x100, 0x20, Some(1), 0x120));
+        // A pad of the last cut was not queued: its piece ends past its copy.
+        assert!(!gap_continues(Some(0), 0x100, 0x18, Some(0), 0x120));
+        // A buffer of its own on either side.
+        assert!(!gap_continues(None, 0x100, 0x20, Some(0), 0x120));
+        assert!(!gap_continues(Some(0), 0x100, 0x20, None, 0x120));
+        // Overflow, not a gap after it.
+        assert!(!gap_continues(Some(0), u64::MAX, 16, Some(0), 0));
+        // The gap is not right after it.
+        assert!(!gap_continues(Some(0), 0x100, 0x20, Some(0), 0x140));
+    }
+
+    #[test]
+    fn a_gap_across_an_arena_rollover_is_not_queued() {
+        // The copy queued last is in arena 0, at 0x100 for 0x20 bytes.
+        let (last_arena, last_offset, last_len) = (Some(0), 0x100u64, 0x20u64);
+        // A rollover: the gap and the announced piece after it are cut in arena 1.
+        let (gap_arena, gap_offset, gap_len) = (Some(1), 0x0u64, 0x20u64);
+        let (piece_arena, piece_offset) = (Some(1), 0x20u64);
+        // The gap joins the announced piece...
+        assert!(gap_joins(gap_arena, gap_offset, gap_len, piece_arena, piece_offset));
+        // ...but not the copy before it: it is not queued.
+        assert!(!gap_continues(last_arena, last_offset, last_len, gap_arena, gap_offset));
+        assert!(
+            !(gap_continues(last_arena, last_offset, last_len, gap_arena, gap_offset)
+                && gap_joins(gap_arena, gap_offset, gap_len, piece_arena, piece_offset))
+        );
+        // In one arena, both hold: queued.
+        let gap_offset = 0x120;
+        assert!(gap_continues(last_arena, last_offset, last_len, Some(0), gap_offset));
+        assert!(gap_joins(Some(0), gap_offset, gap_len, Some(0), gap_offset + gap_len));
     }
 
     #[test]
