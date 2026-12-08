@@ -33,7 +33,9 @@ impl Drop for Guard {
         let Some(handle) = self.handle.take() else {
             return;
         };
-        let mut session = SESSION.lock().unwrap();
+        // A panic here would happen inside `drop` and abort, so a poisoned
+        // lock (a guard dropped while holding it) is recovered.
+        let mut session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
         // Only the guard that still owns the stored request clears it.
         if *session == Some(handle) {
             *session = None;
