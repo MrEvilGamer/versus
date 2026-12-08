@@ -1296,7 +1296,8 @@ fn sweep_ended_views(flying: bool, now: u64) {
     let ended_now = crate::descriptor::ended_count();
     let last_ended = LAST_ENDED.load(Ordering::Relaxed);
     let last_ms = LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed);
-    if should_sweep_ended_views(flying, ended_now, last_ended, now, last_ms) {
+    let has_deferred = crate::descriptor::has_deferred_ended();
+    if should_sweep_ended_views(flying, ended_now, last_ended, has_deferred, now, last_ms) {
         LAST_ENDED.store(ended_now, Ordering::Relaxed);
         LAST_ENDED_SWEEP_MS.store(now, Ordering::Relaxed);
         let ended_n = crate::descriptor::unmake_ended_views(last_ended, ended_now);
@@ -1306,8 +1307,21 @@ fn sweep_ended_views(flying: bool, now: u64) {
     }
 }
 
-fn should_sweep_ended_views(flying: bool, ended_now: u64, last_ended: u64, now_ms: u64, last_ms: u64) -> bool {
-    !flying && ended_now > last_ended && (ended_now >= last_ended + 32 || now_ms >= last_ms + 5000)
+fn should_sweep_ended_views(
+    flying: bool,
+    ended_now: u64,
+    last_ended: u64,
+    has_deferred: bool,
+    now_ms: u64,
+    last_ms: u64,
+) -> bool {
+    if flying {
+        return false;
+    }
+    if has_deferred {
+        return true;
+    }
+    ended_now > last_ended && (ended_now >= last_ended + 32 || now_ms >= last_ms + 5000)
 }
 
 #[cfg(test)]
@@ -1320,22 +1334,26 @@ mod ended_views_sweep_tests {
         // would be false), `flying == true` must still block sweeping.
         for (late, flying) in [(false, true), (true, true)] {
             let _behind = late && flying;
-            assert!(!should_sweep_ended_views(flying, 100, 0, 10_000, 0));
+            assert!(!should_sweep_ended_views(flying, 100, 0, false, 10_000, 0));
+            assert!(!should_sweep_ended_views(flying, 10, 10, true, 10_000, 0));
         }
 
-        // No new ended views -> skip.
-        assert!(!should_sweep_ended_views(false, 10, 10, 10_000, 0));
+        // No new ended views and no deferred candidates -> skip.
+        assert!(!should_sweep_ended_views(false, 10, 10, false, 10_000, 0));
+
+        // Deferred candidates trigger a retry on the next safe sweep even with no new `ENDED` activity.
+        assert!(should_sweep_ended_views(false, 10, 10, true, 1_000, 1_000));
 
         // Under both 32-entry and 5s thresholds -> skip.
-        assert!(!should_sweep_ended_views(false, 41, 10, 5_999, 1_000));
+        assert!(!should_sweep_ended_views(false, 41, 10, false, 5_999, 1_000));
 
         // >= 32 ended views -> sweep immediately even before 5s.
-        assert!(should_sweep_ended_views(false, 42, 10, 1_500, 1_000));
+        assert!(should_sweep_ended_views(false, 42, 10, false, 1_500, 1_000));
 
         // >= 5s elapsed is a no-flight retry interval only: still blocked while `flying == true`.
-        assert!(!should_sweep_ended_views(true, 11, 10, 6_000, 1_000));
+        assert!(!should_sweep_ended_views(true, 11, 10, false, 6_000, 1_000));
         // >= 5s elapsed with >= 1 ended view and `!flying` -> sweep.
-        assert!(should_sweep_ended_views(false, 11, 10, 6_000, 1_000));
+        assert!(should_sweep_ended_views(false, 11, 10, false, 6_000, 1_000));
     }
 }
 
