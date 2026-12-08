@@ -67,6 +67,8 @@ Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editab
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Larp\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
 2. Edit any key or sensitivity value and restart the game.
 
+The `lt` / `aim_key` and `rt` / `shoot_key` bindings accept mouse buttons, including `Mouse4` and `Mouse5`. Rebinding a trigger to a mouse button releases its old implicit mouse fallback, and key-cap prompts show the configured button. A button explicitly assigned to another action (such as interact, walk, focus, or puzzle drag) also releases that implicit fallback. Explicit trigger bindings work with keyboard driving; `W` / `S` retain their gas / brake functions.
+
 ### Showing PC Key-Cap Button Prompts In-Game
 With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), set in `Larp\bin\launch.ps1`:
 ```powershell

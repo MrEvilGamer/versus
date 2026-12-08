@@ -1915,15 +1915,8 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         }
         first
     };
-    let mouse_claimed = |vk: u8| {
-        cfg.buttons.iter().any(|&(k, _)| k == vk)
-            || cfg.focus_vks.contains(&vk)
-            || cfg.walk_vks.contains(&vk)
-            || cfg.left_drag_vks.contains(&vk)
-            || cfg.right_drag_vks.contains(&vk)
-    };
     let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
-        if mouse_claimed(vk) {
+        if mouse_action_claimed(cfg, vk) {
             first
         } else {
             then(first, &[vk])
@@ -1945,8 +1938,8 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStick, keys(LEFT_STICK)),
         (C::RightStick, then_mouse(keys(RIGHT_STICK), VK_MBUTTON)),
         // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
-        (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
-        (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
+        (C::LeftTrigger, trigger_keys(cfg, cfg.left_trigger_vk, VK_RBUTTON)),
+        (C::RightTrigger, trigger_keys(cfg, cfg.right_trigger_vk, VK_LBUTTON)),
         (C::LeftStickUp, cfg.move_up.clone()),
         (C::LeftStickDown, cfg.move_down.clone()),
         (C::LeftStickLeft, cfg.move_left.clone()),
@@ -2939,6 +2932,28 @@ fn is_mouse_vk(vk: u8) -> bool {
 /// (useful in scripted vehicle seats where the game expects normal prompts).
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
 
+/// Explicit bindings take ownership of a mouse button before implicit pad fallbacks.
+fn mouse_action_claimed(cfg: &Bindings, vk: u8) -> bool {
+    cfg.buttons.iter().any(|&(key, _)| key == vk)
+        || cfg.focus_vks.contains(&vk)
+        || cfg.walk_vks.contains(&vk)
+        || cfg.left_drag_vks.contains(&vk)
+        || cfg.right_drag_vks.contains(&vk)
+        || cfg.left_trigger_vk == vk
+        || cfg.right_trigger_vk == vk
+}
+
+fn trigger_fallback(cfg: &Bindings, bound: u8, fallback: u8) -> bool {
+    !is_mouse_vk(bound) && !mouse_action_claimed(cfg, fallback)
+}
+
+fn trigger_keys(cfg: &Bindings, bound: u8, fallback: u8) -> Vec<u8> {
+    let mut keys = Vec::new();
+    if trigger_fallback(cfg, bound, fallback) { keys.push(fallback); }
+    if bound != 0 && !keys.contains(&bound) { keys.push(bound); }
+    keys
+}
+
 fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     let len = x.hypot(y);
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
@@ -3054,9 +3069,9 @@ fn apply_driving_overrides(
         *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
         *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
     } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
-        if !radial_wheel_active && (mb & MB_LEFT) != 0 {
+        *left_trigger = on_any(&[cfg.left_trigger_vk]).max(on_any(&cfg.move_down));
+        *right_trigger = on_any(&[cfg.right_trigger_vk]).max(on_any(&cfg.move_up));
+        if !radial_wheel_active && (mb & MB_LEFT) != 0 && !mouse_action_claimed(cfg, 0x01) {
             *buttons |= RIGHT_SHOULDER;
         }
     }
@@ -3201,11 +3216,11 @@ fn trigger_for_seat(
     hard_bit: u32,
     hard_vk: u8,
     flying: bool,
-    flight: &FlightBinds,
+    cfg: &Bindings,
 ) -> f32 {
-    if !(flying && flight.claims(vk)) && bound_vk_held(keys, mb, vk) {
+    if !(flying && cfg.flight.claims(vk)) && bound_vk_held(keys, mb, vk) {
         1.0
-    } else if !is_mouse_vk(vk) && !(flying && flight.claims(hard_vk)) && mb & hard_bit != 0 {
+    } else if trigger_fallback(cfg, vk, hard_vk) && !(flying && cfg.flight.claims(hard_vk)) && mb & hard_bit != 0 {
         1.0
     } else {
         0.0
@@ -3302,9 +3317,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // is not itself bound to a mouse button and, in the pilot's seat, while no
     // flight binding (e.g. `flight_fire = Mouse1`) claims that key or button.
     let mut left_trigger =
-        trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
+        trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg);
     let mut right_trigger =
-        trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+        trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg);
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
     if driving {
@@ -5299,14 +5314,14 @@ mod tests {
         let cfg = build_bindings(&map);
 
         // On foot: LMB still drives RT via the hard fallback, and shoot_key (X) drives RT.
-        assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight), 1.0);
-        assert_eq!(trigger_for_seat(&[ks(b'X')], 0, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight), 1.0);
+        assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg), 1.0);
+        assert_eq!(trigger_for_seat(&[ks(b'X')], 0, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg), 1.0);
 
         // Flying: LMB claimed by flight_fire and X claimed by flight_yaw_left do not bleed into RT,
         // while unclaimed RMB still drives LT.
-        assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, true, &cfg.flight), 0.0);
-        assert_eq!(trigger_for_seat(&[ks(b'X')], 0, cfg.right_trigger_vk, MB_LEFT, 0x01, true, &cfg.flight), 0.0);
-        assert_eq!(trigger_for_seat(&[], MB_RIGHT, cfg.left_trigger_vk, MB_RIGHT, 0x02, true, &cfg.flight), 1.0);
+        assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, true, &cfg), 0.0);
+        assert_eq!(trigger_for_seat(&[ks(b'X')], 0, cfg.right_trigger_vk, MB_LEFT, 0x01, true, &cfg), 0.0);
+        assert_eq!(trigger_for_seat(&[], MB_RIGHT, cfg.left_trigger_vk, MB_RIGHT, 0x02, true, &cfg), 1.0);
 
         // I/J/K/L drive the right-stick fallback on foot, but not while claimed by flight keys.
         assert_eq!(ijkl_right_stick(&[ks(b'I')], false, &cfg.flight), (0.0, 1.0));
@@ -5314,5 +5329,45 @@ mod tests {
         assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+    }
+
+    #[test]
+    fn rebound_mouse_triggers_match_prompts_and_driving_input() {
+        use larp_core::pad::PadControl as C;
+        let cfg = build_bindings(&parse_ini_text("lt = Mouse5\nrt = Mouse4\n"));
+        let bound = bound_keys_of(&cfg);
+        assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x06]);
+        assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x05]);
+        assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
+        assert!(!keys_of(&bound, C::RightShoulder).contains(&0x06));
+        for (mb, expected) in [(MB_X1, (0.0, 1.0)), (MB_X2, (1.0, 0.0)), (0, (0.0, 0.0))] {
+            let (mut buttons, mut lt, mut rt, mut ly) = (0, 0.0, 0.0, 0.0);
+            apply_driving_overrides(&cfg, &[], mb, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!((lt, rt), expected);
+            assert_eq!(buttons, 0);
+        }
+    }
+
+    #[test]
+    fn explicit_mouse_actions_release_trigger_fallbacks_and_drive_by_fire() {
+        use larp_core::pad::PadControl as C;
+        for action in ["interact", "focus", "walk", "left_stick_drag", "right_stick_drag"] {
+            let cfg = build_bindings(&parse_ini_text(&format!("{action} = Mouse1\n")));
+            assert!(!keys_of(&bound_keys_of(&cfg), C::RightTrigger).contains(&0x01), "{action}");
+            assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg), 0.0, "{action}");
+            let (mut buttons, mut lt, mut rt, mut ly) = (0, 0.0, 0.0, 0.0);
+            apply_driving_overrides(&cfg, &[], MB_LEFT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!(buttons & RIGHT_SHOULDER, 0, "{action}");
+        }
+    }
+
+    #[test]
+    fn swapped_mouse_triggers_are_not_also_hard_fallbacks() {
+        use larp_core::pad::PadControl as C;
+        let cfg = build_bindings(&parse_ini_text("lt = Mouse1\nrt = X\n"));
+        assert_eq!(keys_of(&bound_keys_of(&cfg), C::LeftTrigger), vec![0x01]);
+        assert_eq!(keys_of(&bound_keys_of(&cfg), C::RightTrigger), vec![b'X']);
+        assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.left_trigger_vk, MB_RIGHT, 0x02, false, &cfg), 1.0);
+        assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg), 0.0);
     }
 }
