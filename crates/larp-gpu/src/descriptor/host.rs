@@ -1255,44 +1255,55 @@ impl HostHeap {
     ///   unsubmitted recording list.
     /// - Notifies `crate::texevents::not_shown(handle)` and `nulled()` after
     ///   unmaking so the registry releases its `Hosted` pin as well.
-    pub(crate) fn unmake_ended_views(&self, base: u64, step: u64, ended_entries: Option<&[u32]>) -> usize {
-        let candidates: Vec<(u32, u64)> = match ended_entries {
-            Some(entries) => {
-                let mut map = self.by_table_entry.lock().unwrap_or_else(|e| e.into_inner());
-                let mut out = Vec::new();
-                for &entry in entries {
-                    if let Some(slots) = map.remove(&entry) {
-                        out.extend(slots);
-                    }
-                }
-                out
-            }
-            None => {
-                // `ENDED` wrapped (>16k releases since last sweep): inspect only
-                // tracked table entries (not all 83k+ heap slots).
-                let tracked: Vec<(u32, u32, u32)> = {
-                    let map = self.by_table_entry.lock().unwrap_or_else(|e| e.into_inner());
-                    map.values()
-                        .flat_map(|v| v.iter().copied())
-                        .map(|(slot, key)| (slot, key as u32, (key >> 32) as u32))
-                        .collect()
-                };
-                if tracked.is_empty() {
-                    return 0;
-                }
-                let ended = super::filter_ended_entries(&tracked);
-                let mut map = self.by_table_entry.lock().unwrap_or_else(|e| e.into_inner());
-                for &(_, key) in &ended {
-                    if let Some(slots) = map.get_mut(&(key as u32)) {
-                        slots.retain(|&(_, k)| k != key);
-                        if slots.is_empty() {
-                            map.remove(&(key as u32));
+    /// Collects tracked `(slot, table_index, generation)` pairs for `ended_entries`
+    /// (or all tracked entries when `ENDED` wrapped), filters them through `filter`
+    /// against `VIEWS` so a live view that reused a freed table index is never
+    /// unmade, and removes only the genuinely ended `(slot, key)` pairs from `map`.
+    fn take_ended_candidates(
+        map: &std::sync::Mutex<std::collections::HashMap<u32, Vec<(u32, u64)>>>,
+        ended_entries: Option<&[u32]>,
+        filter: impl FnOnce(&[(u32, u32, u32)]) -> Vec<(u32, u64)>,
+    ) -> Vec<(u32, u64)> {
+        let tracked: Vec<(u32, u32, u32)> = {
+            let map = map.lock().unwrap_or_else(|e| e.into_inner());
+            match ended_entries {
+                Some(entries) => {
+                    let mut out = Vec::new();
+                    for &entry in entries {
+                        if let Some(slots) = map.get(&entry) {
+                            out.extend(slots.iter().map(|&(slot, key)| (slot, key as u32, (key >> 32) as u32)));
                         }
                     }
+                    out
                 }
-                ended
+                None => map
+                    .values()
+                    .flat_map(|v| v.iter().copied())
+                    .map(|(slot, key)| (slot, key as u32, (key >> 32) as u32))
+                    .collect(),
             }
         };
+        if tracked.is_empty() {
+            return Vec::new();
+        }
+        let ended = filter(&tracked);
+        if ended.is_empty() {
+            return Vec::new();
+        }
+        let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+        for &(slot, key) in &ended {
+            if let Some(slots) = map.get_mut(&(key as u32)) {
+                slots.retain(|&(s, k)| !(s == slot && k == key));
+                if slots.is_empty() {
+                    map.remove(&(key as u32));
+                }
+            }
+        }
+        ended
+    }
+
+    pub(crate) fn unmake_ended_views(&self, base: u64, step: u64, ended_entries: Option<&[u32]>) -> usize {
+        let candidates = Self::take_ended_candidates(&self.by_table_entry, ended_entries, super::filter_ended_entries);
         if candidates.is_empty() {
             return 0;
         }
@@ -4475,6 +4486,32 @@ mod tests {
         assert!(dynamic_refusal_due(1024));
         assert!(!dynamic_refusal_due(1025));
         assert!(dynamic_refusal_due(2048));
+    }
+
+    /// Regression test for reused `VIEWS` table indices: when `descriptor::forget`
+    /// frees table index `i` (recording only `i` in `ENDED`) and a new live view
+    /// reuses `i` with a newer generation before the next sweep, `take_ended_candidates`
+    /// must return only the ended generation and keep the live `(slot, new_key)`
+    /// intact in `by_table_entry`.
+    #[test]
+    fn take_ended_candidates_preserves_live_view_reusing_freed_table_index() {
+        let map = std::sync::Mutex::new(std::collections::HashMap::<u32, Vec<(u32, u64)>>::new());
+        let entry = 42u32;
+        let old_key = (1u64 << 32) | u64::from(entry);
+        let live_key = (2u64 << 32) | u64::from(entry);
+        map.lock().unwrap().insert(entry, vec![(100, old_key), (200, live_key)]);
+
+        let ended = HostHeap::take_ended_candidates(&map, Some(&[entry]), |tracked| {
+            // Simulate `VIEWS.list[42].1 == 2` (gen 1 ended, gen 2 is live).
+            tracked
+                .iter()
+                .filter(|&&(_, i, gen_)| !(i == entry && gen_ == 2))
+                .map(|&(slot, i, gen_)| (slot, (u64::from(gen_) << 32) | u64::from(i)))
+                .collect()
+        });
+
+        assert_eq!(ended, vec![(100, old_key)]);
+        assert_eq!(map.lock().unwrap().get(&entry), Some(&vec![(200, live_key)]));
     }
 
     /// Typed buffer views of integer formats are marked in the table of
