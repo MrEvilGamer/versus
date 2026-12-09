@@ -438,6 +438,11 @@ pub(crate) struct Hosted {
     /// runs per `Hosted` and a successful pre-create can never be raced or
     /// discarded by a concurrent `get_or_init -> None`.
     make_lock: Mutex<()>,
+    /// True once [`Hosted::try_precreate`] installed `made`; cleared on `Drop`.
+    precreated_alive: AtomicBool,
+    /// True while a pre-created texture has not yet been consumed by
+    /// [`Hosted::texture`] or dropped.
+    precreated_pending: AtomicBool,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -495,6 +500,14 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
+/// Live and peak `[count, gpu_bytes]` for textures installed via
+/// [`Hosted::try_precreate`], tracked both over their full lifetime (`LIVE` /
+/// `PEAK`) and strictly during the speculative window before [`Hosted::texture`]
+/// consumes them (`PENDING` / `PEAK_PENDING`).
+static PRECREATED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PRECREATED_PEAK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PRECREATED_PENDING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PRECREATED_PEAK_PENDING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
@@ -557,6 +570,8 @@ impl Hosted {
             title: shape.desc,
             made: OnceLock::new(),
             make_lock: Mutex::new(()),
+            precreated_alive: AtomicBool::new(false),
+            precreated_pending: AtomicBool::new(false),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -651,7 +666,13 @@ impl Hosted {
                 Some((texture, bytes))
             })
             .as_ref()
-            .map(|(texture, _)| texture)
+            .map(|(texture, bytes)| {
+                if self.precreated_pending.swap(false, Relaxed) {
+                    PRECREATED_PENDING[0].fetch_sub(1, Relaxed);
+                    PRECREATED_PENDING[1].fetch_sub(*bytes, Relaxed);
+                }
+                texture
+            })
     }
 
     /// Speculatively pre-creates the host texture off the submit thread
@@ -697,6 +718,16 @@ impl Hosted {
             sized[1].fetch_add(installed_bytes, Relaxed);
             MADE[self.kind].fetch_add(1, Relaxed);
             MADE_BY[Maker::Precreate as usize].fetch_add(1, Relaxed);
+            self.precreated_alive.store(true, Relaxed);
+            self.precreated_pending.store(true, Relaxed);
+            let live_n = PRECREATED_LIVE[0].fetch_add(1, Relaxed) + 1;
+            let live_b = PRECREATED_LIVE[1].fetch_add(installed_bytes, Relaxed) + installed_bytes;
+            PRECREATED_PEAK[0].fetch_max(live_n, Relaxed);
+            PRECREATED_PEAK[1].fetch_max(live_b, Relaxed);
+            let pend_n = PRECREATED_PENDING[0].fetch_add(1, Relaxed) + 1;
+            let pend_b = PRECREATED_PENDING[1].fetch_add(installed_bytes, Relaxed) + installed_bytes;
+            PRECREATED_PEAK_PENDING[0].fetch_max(pend_n, Relaxed);
+            PRECREATED_PEAK_PENDING[1].fetch_max(pend_b, Relaxed);
         }
         installed
     }
@@ -761,6 +792,14 @@ impl Drop for Hosted {
         let by = &ALIVE_BY[size_class(bytes)];
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
+        if self.precreated_pending.swap(false, Relaxed) {
+            PRECREATED_PENDING[0].fetch_sub(1, Relaxed);
+            PRECREATED_PENDING[1].fetch_sub(bytes, Relaxed);
+        }
+        if self.precreated_alive.swap(false, Relaxed) {
+            PRECREATED_LIVE[0].fetch_sub(1, Relaxed);
+            PRECREATED_LIVE[1].fetch_sub(bytes, Relaxed);
+        }
         RETIRED[self.kind].fetch_add(1, Relaxed);
         // A running submission may still read it.
         crate::host::retire(texture);
@@ -4421,7 +4460,8 @@ pub(crate) fn report(frames: f64) {
          the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
          by who needed them \
          first, the texture thread/a drain/a bind or copy making a slot/off-submit pre-create {}, the host had no memory for {}, made with \
-         another description than their footprints' {} (expected 0)",
+         another description than their footprints' {} (expected 0); pre-created retained: alive {} ({:.1} MB, peak {} / {:.1} MB GPU, {} B host), \
+         pending before submit {} ({:.1} MB, peak {} / {:.1} MB GPU, {} B host)",
         per(RELEASES),
         per(UNMAPS),
         per(HANDLE_RELEASES),
@@ -4436,6 +4476,16 @@ pub(crate) fn report(frames: f64) {
         kinds(&MADE_BY),
         NOT_MADE.load(Relaxed),
         MADE_UNLIKE.load(Relaxed),
+        PRECREATED_LIVE[0].load(Relaxed),
+        PRECREATED_LIVE[1].load(Relaxed) as f64 / 1e6,
+        PRECREATED_PEAK[0].load(Relaxed),
+        PRECREATED_PEAK[1].load(Relaxed) as f64 / 1e6,
+        PRECREATED_PEAK[0].load(Relaxed) * std::mem::size_of::<Hosted>() as u64,
+        PRECREATED_PENDING[0].load(Relaxed),
+        PRECREATED_PENDING[1].load(Relaxed) as f64 / 1e6,
+        PRECREATED_PEAK_PENDING[0].load(Relaxed),
+        PRECREATED_PEAK_PENDING[1].load(Relaxed) as f64 / 1e6,
+        PRECREATED_PEAK_PENDING[0].load(Relaxed) * std::mem::size_of::<Hosted>() as u64,
     );
     tracing::debug!(
         "  texture events per frame, video planes (tex_bink_writeback_frame_planes): write-backs {:.2}, of them of the \
