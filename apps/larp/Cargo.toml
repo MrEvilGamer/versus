@@ -7,6 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "larp"
+path = "src/main.rs"
+
+[[bin]]
+name = "victory"
+path = "src/main.rs"
+
 [dependencies]
 larp-core.workspace = true
 larp-pe.workspace = true
