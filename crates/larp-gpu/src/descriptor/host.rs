@@ -1259,6 +1259,16 @@ impl HostHeap {
     ///   unsubmitted recording list.
     /// - Notifies `crate::texevents::not_shown(handle)` and `nulled()` after
     ///   unmaking so the registry releases its `Hosted` pin as well.
+    /// Returns `new_made` for reverse-index tracking only when the view has an
+    /// owning resource (`view.resources() != [0, 0]`). Ownerless views
+    /// (`View::Constant` / `View::Placed`) can be evicted from `VIEWS` while
+    /// intentionally keeping their host descriptor live, so they must never be
+    /// tracked or reclaimed by a wrapped `ENDED` scan.
+    #[inline]
+    fn tracked_reverse_key(new_made: u64, has_owner: bool) -> u64 {
+        if has_owner { new_made } else { 0 }
+    }
+
     /// Keeps a stripe's reverse index bounded to current slot ownership: when a
     /// slot changes from `prev_key` to `new_key`, removes the superseded
     /// `(index, prev_key)` pair and inserts `(index, new_key)` if it names a
@@ -2024,7 +2034,8 @@ impl HostHeap {
                         });
                     }
                 }
-                self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                let prev_key = self.made[index as usize].swap(0, std::sync::atomic::Ordering::Relaxed);
+                Self::update_reverse_index(&mut made_guard, index, prev_key, 0);
                 self.null_kind[index as usize].store(
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
                     std::sync::atomic::Ordering::Relaxed,
@@ -2066,7 +2077,8 @@ impl HostHeap {
                         // texture now; the making that ends the hold makes
                         // it ([`REMADE_AWAY`]).
                         if again && prev_made == key {
-                            self.made[index as usize].store(REMADE_AWAY, std::sync::atomic::Ordering::Relaxed);
+                            let prev_key = self.made[index as usize].swap(REMADE_AWAY, std::sync::atomic::Ordering::Relaxed);
+                            Self::update_reverse_index(&mut made_guard, index, prev_key, 0);
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -2128,7 +2140,8 @@ impl HostHeap {
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
             let new_made = if later { 0 } else { key };
             let prev_key = self.made[index as usize].swap(new_made, std::sync::atomic::Ordering::Relaxed);
-            Self::update_reverse_index(&mut made_guard, index, prev_key, new_made);
+            let tracked_new = Self::tracked_reverse_key(new_made, view.resources() != [0, 0]);
+            Self::update_reverse_index(&mut made_guard, index, prev_key, tracked_new);
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -2163,7 +2176,8 @@ impl HostHeap {
                     // the same words, makes it. (Or the texture could not
                     // be shown.) It shows nothing of the registry.
                     (None, _) => {
-                        self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                        let prev_key = self.made[index as usize].swap(0, std::sync::atomic::Ordering::Relaxed);
+                        Self::update_reverse_index(&mut made_guard, index, prev_key, 0);
                         crate::texevents::unshown(handle);
                     }
                     (Some(_), Some(m)) => crate::texevents::slot_made(m),
@@ -4633,15 +4647,55 @@ mod tests {
         for step in 1u32..=128 {
             let next = (1u64 << 32) | u64::from(step);
             HostHeap::update_reverse_index(&mut map, slot, prev, next);
-            prev = next;
+            // Simulate pool-return nulling (`key -> 0`) on every even step so
+            // the next bind starts from `prev = 0` and cannot unlink `next`
+            // unless the null transition unlinked it first.
+            if step % 2 == 0 {
+                HostHeap::update_reverse_index(&mut map, slot, next, 0);
+                assert!(map.is_empty());
+                prev = 0;
+            } else {
+                prev = next;
+            }
         }
-        // Repeated rebinds of the same slot must leave only the latest mapping.
+        // Final bind after repeated direct + null-mediated rebinds leaves only 1 entry.
+        let last = (1u64 << 32) | 999;
+        HostHeap::update_reverse_index(&mut map, slot, prev, last);
         assert_eq!(map.len(), 1);
-        assert_eq!(map.get(&128), Some(&vec![(slot, (1u64 << 32) | 128)]));
+        assert_eq!(map.get(&999), Some(&vec![(slot, last)]));
 
         // Unmaking the slot removes the last remaining mapping cleanly.
-        HostHeap::update_reverse_index(&mut map, slot, prev, 0);
+        HostHeap::update_reverse_index(&mut map, slot, last, 0);
         assert!(map.is_empty());
+    }
+
+    #[test]
+    fn wrapped_ended_scan_preserves_ownerless_descriptors() {
+        let stripes = vec![MadeStripe(Mutex::new(std::collections::HashMap::new()))];
+        let owned_entry = 10u32;
+        let ownerless_entry = 20u32;
+        let owned_key = (1u64 << 32) | u64::from(owned_entry);
+        let ownerless_key = (1u64 << 32) | u64::from(ownerless_entry);
+
+        {
+            let mut map = stripes[0].0.lock().unwrap();
+            // Resource-owning view (`has_owner = true`) is tracked.
+            HostHeap::update_reverse_index(&mut map, 1, 0, HostHeap::tracked_reverse_key(owned_key, true));
+            // Ownerless Constant/Placed view (`has_owner = false`) is NOT tracked.
+            HostHeap::update_reverse_index(&mut map, 2, 0, HostHeap::tracked_reverse_key(ownerless_key, false));
+        }
+
+        // Wrapped `ENDED` log (`None`): simulate BOTH entries evicted from `VIEWS`.
+        let ended = HostHeap::take_ended_candidates(&stripes, |_| 0, None, |tracked| {
+            tracked
+                .iter()
+                .map(|&(slot, i, gen_)| (slot, (u64::from(gen_) << 32) | u64::from(i)))
+                .collect()
+        });
+
+        // Only the resource-owning slot is reclaimed; the ownerless descriptor is preserved.
+        assert_eq!(ended, vec![(1, owned_key)]);
+        assert!(stripes[0].0.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -1288,9 +1288,11 @@ fn sweep() {
 }
 
 /// Sweeps shader-visible descriptor slots whose `VIEWS` table entry has ended
-/// (`descriptor::forget`), only when no GPU flights are in flight (`!flying`)
-/// so no submitted command list can observe a nulled slot or released resource.
-fn sweep_ended_views(flying: bool, now: u64) {
+/// (`descriptor::forget`), only while holding `Host::submitted` (excluding any
+/// concurrent submission or flight publication) and when no GPU flights are in
+/// flight (`!flying`), so no submitted command list can observe a nulled slot
+/// or released resource.
+fn sweep_ended_views_locked(_submitted: &[u64; 2], flying: bool, now: u64) {
     static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static LAST_ENDED_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ended_now = crate::descriptor::ended_count();
@@ -1354,6 +1356,34 @@ mod ended_views_sweep_tests {
         assert!(!should_sweep_ended_views(true, 11, 10, false, 6_000, 1_000));
         // >= 5s elapsed with >= 1 ended view and `!flying` -> sweep.
         assert!(should_sweep_ended_views(false, 11, 10, false, 6_000, 1_000));
+    }
+
+    #[test]
+    fn sweep_ended_views_holds_submission_mutex_against_concurrent_submitter() {
+        use std::sync::{Arc, Barrier, Mutex};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let submitted = Arc::new(Mutex::new([0u64; 2]));
+        let in_sweep = Arc::new(Barrier::new(2));
+        let sweep_finished = Arc::new(AtomicBool::new(false));
+
+        let s1 = submitted.clone();
+        let b1 = in_sweep.clone();
+        let f1 = sweep_finished.clone();
+        let sweeper = std::thread::spawn(move || {
+            let guard = s1.lock().unwrap();
+            b1.wait();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            super::sweep_ended_views_locked(&guard, false, 0);
+            f1.store(true, Ordering::Release);
+        });
+
+        in_sweep.wait();
+        // A concurrent submitter must block on `submitted` until the ended-view
+        // sweep completes, rather than skipping ahead while descriptors mutate.
+        let _sub_guard = submitted.lock().unwrap();
+        assert!(sweep_finished.load(Ordering::Acquire));
+        sweeper.join().unwrap();
     }
 }
 
@@ -10994,7 +11024,6 @@ impl Host {
             && let Some(_guard) = try_enter_sweep(&SWEEPING)
         {
             sweep();
-            sweep_ended_views(flying(), now);
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
     }
@@ -11048,6 +11077,9 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Sweep ended descriptor views under `self.submitted` so no concurrent
+        // submission can slip in or publish a flight during invalidation.
+        sweep_ended_views_locked(&submitted, flying(), now_ms());
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
