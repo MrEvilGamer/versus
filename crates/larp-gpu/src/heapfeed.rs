@@ -192,9 +192,38 @@ pub(crate) struct Queued {
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    /// Pad bytes at the end of `len` (from [`pad_fillable`]): queued with
+    /// the copy but not part of its announcement. Only the last piece's pad
+    /// survives coalescing, as the merged copy's trailing pad.
+    pad: u32,
     /// Number of [`Staging`] arena cuts coalesced into this copy, so
     /// [`Staging::taken`] decrements `waiting` once per cut.
     pieces: u32,
+}
+
+impl Queued {
+    /// The destination offset just past this copy's announced bytes:
+    /// `at + len - pad`.
+    fn announced_end(&self) -> u64 {
+        self.at + self.len - self.pad as u64
+    }
+}
+
+/// Trim the pad of a queued copy at `at` of `len` bytes (its last `pad`
+/// bytes pad, not announced) where a copy beginning at `new_at` lies in
+/// that pad, `[announced_end, at + len)`: the trimmed `(len, pad)`, ending
+/// where the new copy begins. Announced bytes are never trimmed, and a
+/// copy beginning at the pad's end (`at + len`) needs no trim.
+fn pad_trim(at: u64, len: u64, pad: u32, new_at: u64) -> Option<(u64, u32)> {
+    if pad == 0 {
+        return None;
+    }
+    let announced_end = at.checked_add(len.checked_sub(pad as u64)?)?;
+    let queued_end = at.checked_add(len)?;
+    if !(announced_end..queued_end).contains(&new_at) {
+        return None;
+    }
+    Some((new_at - at, (new_at - announced_end) as u32))
 }
 
 /// The card buffer and what it is of.
@@ -871,10 +900,30 @@ impl Feed {
         Ok(())
     }
 
+    /// Trims the pad of the last queued copy where a copy beginning at
+    /// destination `at` (its queued copy reaching `reach`) lies inside that
+    /// pad, so the two destinations do not overlap: an overlap would refuse
+    /// coalescing here and split the host's copies into two runs there.
+    /// Announced bytes are never trimmed (`pad_trim`).
+    fn cut_pad(&mut self, at: u64, reach: u64) {
+        if reach <= at {
+            return;
+        }
+        if let Some(prev) = self.queued.last_mut()
+            && at >= prev.announced_end()
+            && let Some((len, pad)) = pad_trim(prev.at, prev.len, prev.pad, at)
+        {
+            prev.len = len;
+            prev.pad = pad;
+        }
+    }
+
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
-    /// offset and card-buffer destination.
-    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+    /// offset and card-buffer destination. `pad` is the copy's trailing pad
+    /// (see [`Queued::pad`]), the merged copy's pad when it coalesces.
+    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64, pad: u32) {
+        self.cut_pad(at, at.saturating_add(len));
         if let Some(prev) = self.queued.last_mut()
             && prev.buffer == buffer
             && let Some(merged_len) =
@@ -882,10 +931,11 @@ impl Feed {
         {
             prev.len = merged_len;
             prev.pieces += 1;
+            prev.pad = pad;
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        self.queued.push(Queued { buffer, offset, arena, at, len, pad, pieces: 1 });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -1014,7 +1064,7 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of the cut's bytes,
             // `queued` at most (`pad` is the cut's pad), apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, queued as usize) };
-            self.push_queued(buffer, offset, arena, (from - start) as u64, queued);
+            self.push_queued(buffer, offset, arena, (from - start) as u64, queued, pad.unwrap_or(0) as u32);
             return;
         }
         take(from, data, len);
@@ -1023,9 +1073,48 @@ impl Feed {
             // what lies of it past `len`.
             take(to, unsafe { data.add(len) }, pad);
         }
-        self.push_queued(buffer, offset, arena, (from - start) as u64, queued);
+        self.push_queued(buffer, offset, arena, (from - start) as u64, queued, pad.unwrap_or(0) as u32);
     }
 
+    /// The queued copies, cut to what the card does not write now
+    /// (`cards_own` at this moment: a flip since they were queued may have
+    /// made ranges of theirs the card's), in order, draining them. Each
+    /// copy's staging cuts are taken by submission `number`: the first part
+    /// of a cut copy carries them ([`take_queued_pieces`]), a copy dropped
+    /// whole takes its own here.
+    fn trim_queued(&mut self, number: u64) -> Vec<Queued> {
+        let queued = std::mem::take(&mut self.queued);
+        let start = self.heap.as_ref().map_or(0, |heap| heap.start);
+        let mut kept = Vec::with_capacity(queued.len());
+        for q in queued {
+            let from = start + q.at as usize;
+            let to = from + q.len as usize;
+            // The common case: nothing the card writes lies over it.
+            if disjoint(from, to, &self.cards_own) {
+                kept.push(q);
+                continue;
+            }
+            let mut pieces = q.pieces;
+            for (a, b) in copy_parts(q.at, q.len, start, &self.cards_own) {
+                // Only the part reaching the copy's end keeps its trailing pad.
+                let part_pad = if b as u64 == q.at + q.len { q.pad.min((b - a) as u32) } else { 0 };
+                kept.push(Queued {
+                    buffer: q.buffer.clone(),
+                    offset: q.offset + (a as u64 - q.at),
+                    arena: q.arena,
+                    at: a as u64,
+                    len: (b - a) as u64,
+                    pad: part_pad,
+                    pieces: std::mem::take(&mut pieces),
+                });
+            }
+            // Wholly in the card's own ranges: nothing of its is sent, its
+            // cuts taken all the same.
+            for _ in 0..pieces {
+                self.staging.taken(q.arena, number);
+            }
+        }
+        kept
     }
 }
 
@@ -3417,5 +3506,197 @@ mod tests {
         // Clear of it: one part, the whole copy.
         let parts: Vec<_> = copy_parts(0x100, 0x40, start, &own).into_iter().collect();
         assert_eq!(parts, vec![(0x100, 0x140)]);
+    }
+
+    #[test]
+    fn a_copy_beginning_in_the_previous_copys_pad_drains_as_one_run() {
+        // Mirrors `Feed::queue`/`queue_piece`/`push_queued` on one arena:
+        // 20B at heap+0x20 carries 12B of pad to +0x40; the next 20B at
+        // +0x34 begins at the first copy's announced end, inside its pad.
+        // Left untrimmed, the destinations overlap ([0x20,0x40) and
+        // [0x34,0x54)) and the host splits them into two runs.
+        struct Entry {
+            arena: Option<usize>,
+            offset: u64,
+            at: u64,
+            len: u64,
+            pad: u32,
+            pieces: u32,
+        }
+        struct Sim {
+            start: usize,
+            end: usize,
+            own: Vec<(usize, usize)>,
+            queued: Vec<Entry>,
+            used: u64,
+        }
+        impl Sim {
+            fn cut(&mut self, len: u64) -> u64 {
+                let offset = self.used;
+                self.used += Staging::piece(len);
+                offset
+            }
+            fn queue_cut(&mut self, offset: u64, at: u64, len: u64, pad: Option<usize>) {
+                let queued_len = len + pad.unwrap_or(0) as u64;
+                if let Some(prev) = self.queued.last_mut()
+                    && let Some((len, pad)) = pad_trim(prev.at, prev.len, prev.pad, at)
+                {
+                    prev.len = len;
+                    prev.pad = pad;
+                }
+                if let Some(prev) = self.queued.last_mut()
+                    && let Some(merged) = can_coalesce_span(
+                        prev.arena, prev.offset, prev.at, prev.len, prev.pieces, Some(0), offset, at, queued_len,
+                    )
+                {
+                    prev.len = merged;
+                    prev.pieces += 1;
+                    prev.pad = pad.unwrap_or(0) as u32;
+                    return;
+                }
+                self.queued.push(Entry {
+                    arena: Some(0),
+                    offset,
+                    at,
+                    len: queued_len,
+                    pad: pad.unwrap_or(0) as u32,
+                    pieces: 1,
+                });
+            }
+            fn announce(&mut self, from: usize, to: usize) {
+                let last = self
+                    .queued
+                    .last()
+                    .map(|e| (e.arena, self.start + e.at as usize + e.len as usize, e.offset, e.len));
+                if let Some((last_arena, last_end, last_offset, last_len)) = last
+                    && let Some(gap) =
+                        gap_fillable(last_arena, last_end, from, (to - from) as u64, self.start, self.end, &self.own)
+                {
+                    let gap_offset = self.cut(gap as u64);
+                    if gap_continues(last_arena, last_offset, last_len, Some(0), gap_offset)
+                        && gap_joins(Some(0), gap_offset, gap as u64, Some(0), self.used)
+                    {
+                        self.queue_cut(gap_offset, (last_end - self.start) as u64, gap as u64, None);
+                    }
+                }
+                let offset = self.cut((to - from) as u64);
+                let pad = pad_fillable((to - from) as u64, to, self.end, &self.own);
+                self.queue_cut(offset, (from - self.start) as u64, (to - from) as u64, pad);
+            }
+            fn runs(&self) -> usize {
+                // `copy_runs` in miniature: a copy beginning before the
+                // previous copy's destination end begins the next run.
+                let mut runs = 0;
+                let mut prev_end: Option<u64> = None;
+                for e in &self.queued {
+                    if prev_end.is_none_or(|end| e.at < end) {
+                        runs += 1;
+                    }
+                    prev_end = Some(e.at + e.len);
+                }
+                runs
+            }
+        }
+        let mut sim = Sim { start: 0x1000, end: 0x2000, own: Vec::new(), queued: Vec::new(), used: 0 };
+        sim.announce(0x1020, 0x1034);
+        sim.announce(0x1034, 0x1048);
+        assert_eq!(sim.runs(), 1, "one run: {:?}", sim.queued.iter().map(|e| (e.at, e.len)).collect::<Vec<_>>());
+        assert_eq!(sim.queued.len(), 2);
+        assert_eq!(sim.queued[0].at + sim.queued[0].len, sim.queued[1].at);
+        assert_eq!(sim.queued[0].pad, 0);
+    }
+
+    #[test]
+    fn a_copy_beginning_at_the_previous_copys_pad_end_still_coalesces() {
+        // 20B at heap+0x20 (pad to +0x40), then 20B at +0x40: the second
+        // begins exactly at the first's pad end, where its cut touches the
+        // first's, so the two coalesce into one queued copy.
+        struct Entry {
+            arena: Option<usize>,
+            offset: u64,
+            at: u64,
+            len: u64,
+            pad: u32,
+            pieces: u32,
+        }
+        struct Sim {
+            start: usize,
+            end: usize,
+            own: Vec<(usize, usize)>,
+            queued: Vec<Entry>,
+            used: u64,
+        }
+        impl Sim {
+            fn cut(&mut self, len: u64) -> u64 {
+                let offset = self.used;
+                self.used += Staging::piece(len);
+                offset
+            }
+            fn queue_cut(&mut self, offset: u64, at: u64, len: u64, pad: Option<usize>) {
+                let queued_len = len + pad.unwrap_or(0) as u64;
+                if let Some(prev) = self.queued.last_mut()
+                    && let Some((len, pad)) = pad_trim(prev.at, prev.len, prev.pad, at)
+                {
+                    prev.len = len;
+                    prev.pad = pad;
+                }
+                if let Some(prev) = self.queued.last_mut()
+                    && let Some(merged) = can_coalesce_span(
+                        prev.arena, prev.offset, prev.at, prev.len, prev.pieces, Some(0), offset, at, queued_len,
+                    )
+                {
+                    prev.len = merged;
+                    prev.pieces += 1;
+                    prev.pad = pad.unwrap_or(0) as u32;
+                    return;
+                }
+                self.queued.push(Entry {
+                    arena: Some(0),
+                    offset,
+                    at,
+                    len: queued_len,
+                    pad: pad.unwrap_or(0) as u32,
+                    pieces: 1,
+                });
+            }
+            fn announce(&mut self, from: usize, to: usize) {
+                let last = self
+                    .queued
+                    .last()
+                    .map(|e| (e.arena, self.start + e.at as usize + e.len as usize, e.offset, e.len));
+                if let Some((last_arena, last_end, last_offset, last_len)) = last
+                    && let Some(gap) =
+                        gap_fillable(last_arena, last_end, from, (to - from) as u64, self.start, self.end, &self.own)
+                {
+                    let gap_offset = self.cut(gap as u64);
+                    if gap_continues(last_arena, last_offset, last_len, Some(0), gap_offset)
+                        && gap_joins(Some(0), gap_offset, gap as u64, Some(0), self.used)
+                    {
+                        self.queue_cut(gap_offset, (last_end - self.start) as u64, gap as u64, None);
+                    }
+                }
+                let offset = self.cut((to - from) as u64);
+                let pad = pad_fillable((to - from) as u64, to, self.end, &self.own);
+                self.queue_cut(offset, (from - self.start) as u64, (to - from) as u64, pad);
+            }
+            fn runs(&self) -> usize {
+                let mut runs = 0;
+                let mut prev_end: Option<u64> = None;
+                for e in &self.queued {
+                    if prev_end.is_none_or(|end| e.at < end) {
+                        runs += 1;
+                    }
+                    prev_end = Some(e.at + e.len);
+                }
+                runs
+            }
+        }
+        let mut sim = Sim { start: 0x1000, end: 0x2000, own: Vec::new(), queued: Vec::new(), used: 0 };
+        sim.announce(0x1020, 0x1034);
+        sim.announce(0x1040, 0x1054);
+        assert_eq!(sim.queued.len(), 1, "one copy");
+        assert_eq!(sim.queued[0].len, 64);
+        assert_eq!(sim.queued[0].pieces, 2);
+        assert_eq!(sim.runs(), 1);
     }
 }
