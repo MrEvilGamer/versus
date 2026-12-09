@@ -722,12 +722,29 @@ impl Hosted {
             self.precreated_pending.store(true, Relaxed);
             let live_n = PRECREATED_LIVE[0].fetch_add(1, Relaxed) + 1;
             let live_b = PRECREATED_LIVE[1].fetch_add(installed_bytes, Relaxed) + installed_bytes;
+            let prev_peak_b = PRECREATED_PEAK[1].fetch_max(live_b, Relaxed);
             PRECREATED_PEAK[0].fetch_max(live_n, Relaxed);
-            PRECREATED_PEAK[1].fetch_max(live_b, Relaxed);
             let pend_n = PRECREATED_PENDING[0].fetch_add(1, Relaxed) + 1;
             let pend_b = PRECREATED_PENDING[1].fetch_add(installed_bytes, Relaxed) + installed_bytes;
+            let prev_pend_b = PRECREATED_PEAK_PENDING[1].fetch_max(pend_b, Relaxed);
             PRECREATED_PEAK_PENDING[0].fetch_max(pend_n, Relaxed);
-            PRECREATED_PEAK_PENDING[1].fetch_max(pend_b, Relaxed);
+            if (live_b > prev_peak_b && (live_b >> 22) > (prev_peak_b >> 22))
+                || (pend_b > prev_pend_b && (pend_b >> 19) > (prev_pend_b >> 19))
+            {
+                let pk_n = PRECREATED_PEAK[0].load(Relaxed);
+                let pk_b = PRECREATED_PEAK[1].load(Relaxed);
+                let pp_n = PRECREATED_PEAK_PENDING[0].load(Relaxed);
+                let pp_b = PRECREATED_PEAK_PENDING[1].load(Relaxed);
+                tracing::debug!(
+                    peak_alive_count = pk_n,
+                    peak_alive_gpu_bytes = pk_b,
+                    peak_alive_host_bytes = pk_n * std::mem::size_of::<Hosted>() as u64,
+                    peak_pending_count = pp_n,
+                    peak_pending_gpu_bytes = pp_b,
+                    peak_pending_host_bytes = pp_n * std::mem::size_of::<Hosted>() as u64,
+                    "texture events: pre-created mip peak"
+                );
+            }
         }
         installed
     }
