@@ -512,9 +512,9 @@ void comp_main()
                         float rq1_t = 0.0f;
                         if (!any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
                         {
-                            RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE> rq1;
+                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE> rq1;
                             RayDesc rq1_ray = { rq1_origin, 0.0f, rq1_direction, 20.0f };
-                            rq1.TraceRayInline(scene_c, force_opaque(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE), 0x10u, rq1_ray);
+                            rq1.TraceRayInline(scene_c, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE, 0x10u, rq1_ray);
                             while (rq1.Proceed())
                             {
                             }

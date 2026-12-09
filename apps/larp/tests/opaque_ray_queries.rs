@@ -39,6 +39,21 @@ fn source(hash: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
+/// The flags that decide how a ray sees opacity: at most one of them may be set (DXR "Ray flags").
+const OPACITY: [&str; 4] = [
+    "RAY_FLAG_FORCE_OPAQUE",
+    "RAY_FLAG_FORCE_NON_OPAQUE",
+    "RAY_FLAG_CULL_OPAQUE",
+    "RAY_FLAG_CULL_NON_OPAQUE",
+];
+
+fn opacity_flags(flags: &str) -> Vec<&'static str> {
+    let names: Vec<&str> = flags
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .collect();
+    OPACITY.into_iter().filter(|f| names.contains(f)).collect()
+}
+
 #[test]
 fn listed_replacements_trace_only_opaque_geometry() {
     for hash in FORCED_OPAQUE {
@@ -48,15 +63,33 @@ fn listed_replacements_trace_only_opaque_geometry() {
         for (at, open) in text.match_indices("RayQuery<") {
             let rest = &text[at + open.len()..];
             let flags = &rest[..rest.find('>').expect("RayQuery template closes")];
-            assert!(flags.contains("RAY_FLAG_FORCE_OPAQUE"), "{hash}: RayQuery<{flags}> walks non-opaque candidates");
-            assert!(!flags.contains("RAY_FLAG_FORCE_NON_OPAQUE"), "{hash}: RayQuery<{flags}> forces both");
+            // Opaque geometry only: forced opaque, or a query that already skips non-opaque geometry.
+            match opacity_flags(flags).as_slice() {
+                ["RAY_FLAG_FORCE_OPAQUE"] | ["RAY_FLAG_CULL_NON_OPAQUE"] => {}
+                other => panic!("{hash}: RayQuery<{flags}> has opacity flags {other:?}"),
+            }
             queries += 1;
         }
         let mut traces = 0;
         for (at, open) in text.match_indices(".TraceRayInline(") {
             let rest = &text[at + open.len()..];
-            let flags = rest.split(',').nth(1).expect("TraceRayInline flags").trim();
-            assert!(flags.starts_with("force_opaque("), "{hash}: TraceRayInline flags {flags} not forced opaque");
+            let call = &rest[..rest.find(';').expect("TraceRayInline statement ends")];
+            let flags = call.split(',').nth(1).expect("TraceRayInline flags").trim();
+            if let Some(inner) = flags.strip_prefix("force_opaque(") {
+                // force_opaque sets FORCE_OPAQUE: nothing else may set how opacity is seen.
+                assert!(
+                    opacity_flags(inner)
+                        .iter()
+                        .all(|f| *f == "RAY_FLAG_FORCE_NON_OPAQUE"),
+                    "{hash}: force_opaque({inner} combines exclusive flags"
+                );
+            } else {
+                assert_eq!(
+                    opacity_flags(flags),
+                    ["RAY_FLAG_CULL_NON_OPAQUE"],
+                    "{hash}: TraceRayInline flags {flags} not forced opaque"
+                );
+            }
             traces += 1;
         }
         assert!(queries > 0 && traces > 0, "{hash}: no ray query");
