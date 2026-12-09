@@ -31,11 +31,21 @@
 
 #include "view_heap_layout.hlsli"
 
-// Every ray of this program is traced with all geometry opaque (RAY_FLAG_FORCE_OPAQUE in place of
-// FORCE_NON_OPAQUE): the hardware walk ends without a candidate given back to the program, so its candidate
-// body never runs. Non-opaque candidates walked by the program hung an RTX 4080 (DEVICE_HUNG) where the
-// programs that force opaque never did.
-uint force_opaque(uint f) { return (f & ~2u) | 1u; }
+// Built twice (apps/larp/build.rs): as here, and with LARP_OPAQUE_RAYS defined into nvidia-opaque\, which
+// the layer takes on an NVIDIA adapter (LARP_OPAQUE_RAYS=0 or 1 in the environment decides instead). With
+// it every ray of this program is traced with all geometry opaque: RAY_FLAG_FORCE_OPAQUE, and no
+// FORCE_NON_OPAQUE (the template's and the call's flags are combined, and the two together are not
+// allowed); OPAQUE_RAYS sets the template's, force_opaque the call's. The hardware walk then gives back no
+// triangle candidate, so the candidate loop does not run. Non-opaque candidate walks of this program hung
+// an RTX 4080 (DXGI_ERROR_DEVICE_HUNG, #486). Without it both leave the flags as they are, and the DXIL is
+// the same as before; with it, the same as the build tested on the RTX 4080 (#3813).
+#ifdef LARP_OPAQUE_RAYS
+#define OPAQUE_RAYS(f) (((f) & ~2u) | 1u)
+uint force_opaque(uint f) { return OPAQUE_RAYS(f); }
+#else
+#define OPAQUE_RAYS(f) (f)
+#define force_opaque(f) (f)
+#endif
 
 static uint _11989;
 static bool _12032;
@@ -479,7 +489,7 @@ void comp_main()
                         if (_1159 && (0.0f <= _1082) && (_1082 < _1167) && !any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
                         {
                             uint rq1_count = 0u;
-                            RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq1;
+                            RayQuery<OPAQUE_RAYS(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES)> rq1;
                             RayDesc rq1_ray = { rq1_origin, _1082, rq1_direction, _1167 };
                             rq1.TraceRayInline(scene0, force_opaque(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES), 0xA0u, rq1_ray);
                             while (rq1.Proceed())
@@ -692,7 +702,7 @@ void comp_main()
                                 if ((0.0f <= _1153) && (_1153 < _4636) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                                 {
                                     uint rq2_count = 0u;
-                                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq2;
+                                    RayQuery<OPAQUE_RAYS(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES)> rq2;
                                     RayDesc rq2_ray = { rq2_origin, _1153, rq2_direction, _4636 };
                                     rq2.TraceRayInline(scene1, force_opaque(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES), 0xA0u, rq2_ray);
                                     while (rq2.Proceed())

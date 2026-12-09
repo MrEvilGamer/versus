@@ -120,11 +120,21 @@
 
 #include "view_heap_layout.hlsli"
 
-// Every ray of this program is traced with all geometry opaque (RAY_FLAG_FORCE_OPAQUE in place of
-// FORCE_NON_OPAQUE): the hardware walk ends without a candidate given back to the program, so its candidate
-// body never runs. Non-opaque candidates walked by the program hung an RTX 4080 (DEVICE_HUNG) where the
-// programs that force opaque never did.
-uint force_opaque(uint f) { return (f & ~2u) | 1u; }
+// Built twice (apps/larp/build.rs): as here, and with LARP_OPAQUE_RAYS defined into nvidia-opaque\, which
+// the layer takes on an NVIDIA adapter (LARP_OPAQUE_RAYS=0 or 1 in the environment decides instead). With
+// it every ray of this program is traced with all geometry opaque: RAY_FLAG_FORCE_OPAQUE, and no
+// FORCE_NON_OPAQUE (the template's and the call's flags are combined, and the two together are not
+// allowed); OPAQUE_RAYS sets the template's, force_opaque the call's. The hardware walk then gives back no
+// triangle candidate, so the candidate loop does not run. Non-opaque candidate walks of this program hung
+// an RTX 4080 (DXGI_ERROR_DEVICE_HUNG, #486). Without it both leave the flags as they are, and the DXIL is
+// the same as before; with it, the same as the build tested on the RTX 4080 (#3813).
+#ifdef LARP_OPAQUE_RAYS
+#define OPAQUE_RAYS(f) (((f) & ~2u) | 1u)
+uint force_opaque(uint f) { return OPAQUE_RAYS(f); }
+#else
+#define OPAQUE_RAYS(f) (f)
+#define force_opaque(f) (f)
+#endif
 
 static uint _31330;
 
@@ -1050,7 +1060,7 @@ void comp_main()
                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                RayQuery<OPAQUE_RAYS(RAY_FLAG_CULL_BACK_FACING_TRIANGLES)> rq;
                                                 rq.TraceRayInline(scene0, force_opaque(RAY_FLAG_CULL_BACK_FACING_TRIANGLES), _742, rq_ray);
                                                 while (rq.Proceed())
                                                 {
@@ -2945,7 +2955,7 @@ void comp_main()
                                                 if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                    RayQuery<OPAQUE_RAYS(RAY_FLAG_CULL_BACK_FACING_TRIANGLES)> rq;
                                                     rq.TraceRayInline(scene1, force_opaque(RAY_FLAG_CULL_BACK_FACING_TRIANGLES), _742, rq_ray);
                                                     while (rq.Proceed())
                                                     {
@@ -3809,7 +3819,7 @@ void comp_main()
                                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                                RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                                RayQuery<OPAQUE_RAYS(RAY_FLAG_CULL_BACK_FACING_TRIANGLES)> rq;
                                                                 rq.TraceRayInline(scene0, force_opaque(RAY_FLAG_CULL_BACK_FACING_TRIANGLES), _742, rq_ray);
                                                                 while (rq.Proceed())
                                                                 {
@@ -5746,7 +5756,7 @@ void comp_main()
                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                RayQuery<OPAQUE_RAYS(RAY_FLAG_CULL_BACK_FACING_TRIANGLES)> rq;
                                                 rq.TraceRayInline(scene0, force_opaque(RAY_FLAG_CULL_BACK_FACING_TRIANGLES), _742, rq_ray);
                                                 while (rq.Proceed())
                                                 {
@@ -7605,7 +7615,7 @@ void comp_main()
                                                 if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                    RayQuery<OPAQUE_RAYS(RAY_FLAG_CULL_BACK_FACING_TRIANGLES)> rq;
                                                     rq.TraceRayInline(scene1, force_opaque(RAY_FLAG_CULL_BACK_FACING_TRIANGLES), _742, rq_ray);
                                                     while (rq.Proceed())
                                                     {
@@ -8400,7 +8410,7 @@ void comp_main()
                                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                                RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                                RayQuery<OPAQUE_RAYS(RAY_FLAG_CULL_BACK_FACING_TRIANGLES)> rq;
                                                                 rq.TraceRayInline(scene0, force_opaque(RAY_FLAG_CULL_BACK_FACING_TRIANGLES), _742, rq_ray);
                                                                 while (rq.Proceed())
                                                                 {
@@ -11280,7 +11290,7 @@ void comp_main()
                                                 if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                    RayQuery<RAY_FLAG_FORCE_OPAQUE> rq;
+                                                    RayQuery<OPAQUE_RAYS(RAY_FLAG_FORCE_NON_OPAQUE)> rq;
                                                     rq.TraceRayInline(scene2, force_opaque(RAY_FLAG_FORCE_NON_OPAQUE), 255u, rq_ray);
                                                     while (rq.Proceed())
                                                     {
