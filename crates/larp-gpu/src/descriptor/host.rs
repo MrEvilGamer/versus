@@ -1445,6 +1445,16 @@ impl HostHeap {
             if !self.made.get(index as usize).is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed) == expected_key) {
                 return None;
             }
+            // If the title's slot record already names a live view (e.g. a
+            // placed view or a newly written view not yet mirrored into
+            // `self.made`), keep the host descriptor intact so the normal
+            // making path replaces it on next use instead of nulling it.
+            if index < self.dynamic_base {
+                let [tag, i, generation] = super::read_record::<3>(handle);
+                if tag == VIEW_TAG && view_at(i, generation).is_some() {
+                    return None;
+                }
+            }
             if !crate::texevents::linger_over(handle) {
                 return Some(false);
             }
