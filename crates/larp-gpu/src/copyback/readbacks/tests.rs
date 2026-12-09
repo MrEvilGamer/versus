@@ -165,7 +165,11 @@ fn run_writes(
                     )
                 };
                 shadow.gpu_writes(&list, start + offset as u64, len as u64);
-                barriers::wait(&list, barriers::Wait::CopyAfter);
+                barriers::wait_buffers(
+                    &list,
+                    barriers::Wait::CopyAfter,
+                    &[barriers::Buffer::copy_after(&shadow.buffer, barriers::ACCESS_COPY_DEST)],
+                );
             }
             list.close();
             list

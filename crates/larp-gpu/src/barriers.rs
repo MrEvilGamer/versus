@@ -81,8 +81,9 @@
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
+    D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -186,8 +187,102 @@ const _: () = assert!(size_of::<Group>() == 16);
 const _: () = assert!(size_of::<BufferRecord>() == 40);
 const _: () = assert!(size_of::<TextureRecord>() == 64);
 const _: () = assert!(size_of::<Global>() == size_of::<D3D12_GLOBAL_BARRIER>());
+const _: () = assert!(size_of::<Buffer>() == size_of::<D3D12_BUFFER_BARRIER>());
+const _: () = assert!(size_of::<Buffer>() == size_of::<BufferRecord>());
 const _: () = assert!(size_of::<Texture>() == size_of::<D3D12_TEXTURE_BARRIER>());
 const _: () = assert!(size_of::<Texture>() == size_of::<TextureRecord>());
+
+/// A buffer barrier on a host buffer (`D3D12_BUFFER_BARRIER`'s layout):
+/// sync and access before and after, the buffer (borrowed: whoever
+/// records the barrier holds it), and byte range (`0`, `u64::MAX` for the
+/// whole buffer).
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Buffer {
+    pub(crate) sync: [u32; 2],
+    pub(crate) access: [u32; 2],
+    resource: *mut core::ffi::c_void,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+}
+
+impl Buffer {
+    /// Whole-buffer enhanced barrier on a raw resource pointer.
+    #[cfg(test)]
+    pub(crate) fn whole_raw(resource: *mut core::ffi::c_void, sync: [u32; 2], access: [u32; 2]) -> Self {
+        Self {
+            sync,
+            access,
+            resource,
+            offset: 0,
+            size: u64::MAX,
+        }
+    }
+
+    /// Whole-buffer enhanced barrier on `resource`.
+    pub(crate) fn whole(resource: &ID3D12Resource, sync: [u32; 2], access: [u32; 2]) -> Self {
+        Self {
+            sync,
+            access,
+            resource: resource.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        }
+    }
+
+    const fn clamp_after_scopes() -> ([u32; 2], [u32; 2]) {
+        ([SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT])
+    }
+
+    pub(crate) fn clamp_after(dst: &ID3D12Resource) -> Self {
+        let (sync, access) = Self::clamp_after_scopes();
+        Self::whole(dst, sync, access)
+    }
+
+    const fn copy_before_scopes(access_after: u32) -> ([u32; 2], [u32; 2]) {
+        ([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, access_after])
+    }
+
+    pub(crate) fn copy_before(resource: &ID3D12Resource, access_after: u32) -> Self {
+        let (sync, access) = Self::copy_before_scopes(access_after);
+        Self::whole(resource, sync, access)
+    }
+
+    const fn copy_between_scopes(access_before: u32, access_after: u32) -> ([u32; 2], [u32; 2]) {
+        ([SYNC_COPY, SYNC_COPY], [access_before, access_after])
+    }
+
+    pub(crate) fn copy_between(resource: &ID3D12Resource, access_before: u32, access_after: u32) -> Self {
+        let (sync, access) = Self::copy_between_scopes(access_before, access_after);
+        Self::whole(resource, sync, access)
+    }
+
+    const fn copy_after_scopes(access_before: u32) -> ([u32; 2], [u32; 2]) {
+        ([SYNC_COPY, SYNC_ALL], [access_before, ACCESS_COMMON])
+    }
+
+    pub(crate) fn copy_after(resource: &ID3D12Resource, access_before: u32) -> Self {
+        let (sync, access) = Self::copy_after_scopes(access_before);
+        Self::whole(resource, sync, access)
+    }
+
+    pub(crate) fn shader_uav_to_compute_srv(resource: &ID3D12Resource) -> Self {
+        Self::whole(resource, [SYNC_ALL, SYNC_COMPUTE_SHADING], [ACCESS_COMMON, ACCESS_SHADER_RESOURCE])
+    }
+
+    pub(crate) fn compute_uav(resource: &ID3D12Resource) -> Self {
+        Self::whole(
+            resource,
+            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_resource(self) -> *mut core::ffi::c_void {
+        self.resource
+    }
+}
 
 /// A texture barrier on a host texture (`D3D12_TEXTURE_BARRIER`'s layout):
 /// sync, access and layout before and after, the texture (borrowed: whoever
@@ -935,6 +1030,7 @@ impl Wait {
     /// A global barrier whose access before is any (COMMON) has any after:
     /// D3D12 refuses another (the list does not close; vkd3d-proton takes
     /// it), so such a wait names what follows by its sync.
+    #[cfg(feature = "diagnostics")]
     fn global(self) -> Global {
         match self {
             Wait::ClampAfter => Global {
@@ -944,7 +1040,6 @@ impl Wait {
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
-            #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
     }
@@ -974,6 +1069,7 @@ impl Wait {
 
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
@@ -992,16 +1088,62 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// Records the wait `wait` of the layer's own into `list` using targeted
+/// buffer barriers on `buffers` (`D3D12_BARRIER_TYPE_BUFFER`).
+pub(crate) fn wait_buffers(
+    list: &HostList,
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] wait: Wait,
+    buffers: &[Buffer],
+) {
+    if buffers.is_empty() {
+        return;
+    }
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| format!("wait (ours, {}): {} buffer barriers", wait.name(), buffers.len()));
+        recorded(list, wait.site());
+        crate::passes::by(wait.site());
+    }
+    record_buffers(&list.list7, buffers);
+}
+
+/// One `Barrier` call of the buffer barriers `buffers` into `list7`.
+pub(crate) fn record_buffers(list7: &ID3D12GraphicsCommandList7, buffers: &[Buffer]) {
+    if buffers.is_empty() {
+        return;
+    }
+    record_groups(list7, &[], buffers, &[]);
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
-    let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+    record_groups(list7, globals, &[], textures);
+}
+
+/// One `Barrier` call of `globals`, `buffers`, and `textures`.
+fn record_groups(
+    list7: &ID3D12GraphicsCommandList7,
+    globals: &[Global],
+    buffers: &[Buffer],
+    textures: &[Texture],
+) {
+    let mut groups = [D3D12_BARRIER_GROUP::default(); 3];
     let mut count = 0;
     if !globals.is_empty() {
         groups[count] = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
             NumBarriers: globals.len() as u32,
             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
+        };
+        count += 1;
+    }
+    if !buffers.is_empty() {
+        groups[count] = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: buffers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buffers.as_ptr().cast() },
         };
         count += 1;
     }
@@ -1013,9 +1155,13 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         };
         count += 1;
     }
-    // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
-    // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
-    // call, and the textures they borrow are held by the caller.
+    if count == 0 {
+        return;
+    }
+    // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout,
+    // `Buffer` `D3D12_BUFFER_BARRIER`'s, and `Texture` `D3D12_TEXTURE_BARRIER`'s,
+    // the barriers outlive the call, and the resources they borrow are held
+    // by the caller.
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
@@ -1657,5 +1803,130 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn buffer_barriers_encode_expected_layout_and_scopes() {
+        assert_eq!(size_of::<Buffer>(), size_of::<D3D12_BUFFER_BARRIER>());
+        assert_eq!(align_of::<Buffer>(), align_of::<D3D12_BUFFER_BARRIER>());
+
+        let fake: *mut core::ffi::c_void = std::ptr::dangling_mut::<u8>().cast();
+        let (clamp_sync, clamp_access) = Buffer::clamp_after_scopes();
+        let clamp = Buffer::whole_raw(fake, clamp_sync, clamp_access);
+        assert_eq!(clamp.sync, [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT]);
+        assert_eq!(clamp.access, [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT]);
+        assert_eq!(clamp.offset, 0);
+        assert_eq!(clamp.size, u64::MAX);
+        assert_eq!(clamp.raw_resource(), fake);
+
+        assert_eq!(
+            Buffer::copy_before_scopes(ACCESS_COPY_DEST),
+            ([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_DEST])
+        );
+        assert_eq!(
+            Buffer::copy_between_scopes(ACCESS_COPY_DEST, ACCESS_COPY_SOURCE),
+            ([SYNC_COPY, SYNC_COPY], [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE])
+        );
+        assert_eq!(
+            Buffer::copy_after_scopes(ACCESS_COPY_SOURCE),
+            ([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON])
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device with enhanced barriers and debug layer"]
+    fn targeted_buffer_barriers_pass_debug_layer() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12InfoQueue, ID3D12Resource,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::core::Interface;
+
+        const CHILD: &str = "TEST_BUFFER_BARRIERS_DEBUG_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .args([
+                    "--exact",
+                    "barriers::tests::targeted_buffer_barriers_pass_debug_layer",
+                    "--ignored",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .env("LARP_D3D12_DEBUG", "1")
+                .output()
+                .expect("child process started");
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+            return;
+        }
+
+        let host = crate::host::host().expect("D3D12 host with enhanced barriers");
+        let queue: ID3D12InfoQueue = host.device.cast().expect("the debug layer's info queue");
+        // SAFETY: self-contained D3D12 debug-layer validation on a fresh host list.
+        unsafe {
+            queue.ClearStoredMessages();
+            let make_buf = || -> ID3D12Resource {
+                let mut res: Option<ID3D12Resource> = None;
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 4096,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut res,
+                    )
+                    .expect("a default buffer");
+                res.expect("a default buffer")
+            };
+            let buf_a = make_buf();
+            let buf_b = make_buf();
+
+            let list = host.new_list().expect("a host list with enhanced barriers");
+            record_buffers(
+                &list.list7,
+                &[Buffer::copy_before(&buf_a, ACCESS_COPY_DEST), Buffer::copy_before(&buf_b, ACCESS_COPY_SOURCE)],
+            );
+            record_buffers(&list.list7, &[Buffer::copy_between(&buf_a, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE)]);
+            record_buffers(
+                &list.list7,
+                &[Buffer::copy_after(&buf_a, ACCESS_COPY_SOURCE), Buffer::copy_after(&buf_b, ACCESS_COPY_SOURCE)],
+            );
+            record_buffers(&list.list7, &[Buffer::shader_uav_to_compute_srv(&buf_a)]);
+            record_buffers(&list.list7, &[Buffer::compute_uav(&buf_a)]);
+            record_buffers(&list.list7, &[Buffer::clamp_after(&buf_a)]);
+            list.list.Close().expect("list closed cleanly");
+
+            let n = queue.GetNumStoredMessages();
+            let mut texts = Vec::new();
+            for i in 0..n {
+                let mut len = 0usize;
+                let _ = queue.GetMessage(i, None, &mut len);
+                let mut storage = vec![0u8; len];
+                let ptr = storage.as_mut_ptr().cast();
+                if queue.GetMessage(i, Some(ptr), &mut len).is_ok() {
+                    let msg = &*ptr;
+                    let desc = std::slice::from_raw_parts(msg.pDescription, msg.DescriptionByteLength.saturating_sub(1));
+                    texts.push(String::from_utf8_lossy(desc).into_owned());
+                }
+            }
+            assert_eq!(n, 0, "D3D12 debug layer reported messages: {texts:#?}");
+        }
     }
 }

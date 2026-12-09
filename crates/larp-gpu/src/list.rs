@@ -1163,6 +1163,24 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
 /// recording (its first use uploads them; `tex_cmd_copy`'s staging buffer
 /// is released right after the copy is recorded). False otherwise: the copy
 /// is done in title memory at submission, as before.
+/// A pooled card-local buffer for temporary GPU-side copies (`through`),
+/// falling back to a committed buffer when larger than a heap piece.
+fn pooled_copy_buffer(
+    host: &crate::host::Host,
+    size: u64,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON};
+    crate::heaps::buffer(
+        &host.device,
+        crate::heaps::Kind::Card,
+        crate::hostmem::Pool::Bind,
+        size,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_FLAG_NONE,
+    )
+    .or_else(|| host.uav_buffer(crate::hostmem::Pool::Bind, size))
+}
+
 fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> bool {
     let n = len as usize;
     // A buffer object of the class as the destination leaves it first: the
@@ -1216,31 +1234,57 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    let same = std::sync::Arc::ptr_eq(&from, &to);
+    let before = if same {
+        vec![crate::barriers::Buffer::copy_before(&from.buffer, crate::barriers::ACCESS_COPY_SOURCE)]
+    } else {
+        vec![
+            crate::barriers::Buffer::copy_before(&from.buffer, crate::barriers::ACCESS_COPY_SOURCE),
+            crate::barriers::Buffer::copy_before(&to.buffer, crate::barriers::ACCESS_COPY_DEST),
+        ]
+    };
+    crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyBefore, &before);
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
-        if std::sync::Arc::ptr_eq(&from, &to) {
-            // One buffer: through one of the list's own.
-            use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
-            let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
+        if same {
+            // One buffer: through a pooled buffer of the list's own.
+            let Some(through) = pooled_copy_buffer(host, len) else {
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
                 return true;
             };
             list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
-            list.list.ResourceBarrier(&[crate::host::transition(
-                &through,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
+            crate::barriers::wait_buffers(
+                list,
+                crate::barriers::Wait::CopyBetween,
+                &[
+                    crate::barriers::Buffer::copy_between(
+                        &from.buffer,
+                        crate::barriers::ACCESS_COPY_SOURCE,
+                        crate::barriers::ACCESS_COPY_DEST,
+                    ),
+                    crate::barriers::Buffer::copy_between(
+                        &through,
+                        crate::barriers::ACCESS_COPY_DEST,
+                        crate::barriers::ACCESS_COPY_SOURCE,
+                    ),
+                ],
+            );
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    let after = if same {
+        vec![crate::barriers::Buffer::copy_after(&to.buffer, crate::barriers::ACCESS_COPY_DEST)]
+    } else {
+        vec![
+            crate::barriers::Buffer::copy_after(&from.buffer, crate::barriers::ACCESS_COPY_SOURCE),
+            crate::barriers::Buffer::copy_after(&to.buffer, crate::barriers::ACCESS_COPY_DEST),
+        ]
+    };
+    crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyAfter, &after);
     true
 }
 
@@ -1483,9 +1527,7 @@ fn owned_footprint_source(
     data: u64,
     bytes: u64,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
-    };
+    use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
     let Some(shadow) = crate::shadow::find(data, bytes).filter(|s| s.left(data) >= bytes) else {
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
@@ -1494,11 +1536,15 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    crate::barriers::wait_buffers(
+        list,
+        crate::barriers::Wait::CopyBefore,
+        &[crate::barriers::Buffer::copy_before(&shadow.buffer, crate::barriers::ACCESS_COPY_SOURCE)],
+    );
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
-    let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, bytes) else {
+    let Some(through) = pooled_copy_buffer(host, bytes) else {
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
     };
@@ -1506,12 +1552,15 @@ fn owned_footprint_source(
     // above); `through` is fresh, so in the common state until this copy.
     unsafe {
         list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
-        list.list.ResourceBarrier(&[crate::host::transition(
-            &through,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-        )]);
     }
+    crate::barriers::record_buffers(
+        &list.list7,
+        &[crate::barriers::Buffer::copy_between(
+            &through,
+            crate::barriers::ACCESS_COPY_DEST,
+            crate::barriers::ACCESS_COPY_SOURCE,
+        )],
+    );
     list.keep(&through);
     Some((through, 0))
 }
@@ -1581,7 +1630,11 @@ fn read_back(
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        crate::barriers::wait_buffers(
+            list,
+            crate::barriers::Wait::CopyBefore,
+            &[crate::barriers::Buffer::copy_before(&buffer, crate::barriers::ACCESS_COPY_DEST)],
+        );
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -1590,7 +1643,11 @@ fn read_back(
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        crate::barriers::wait_buffers(
+            list,
+            crate::barriers::Wait::CopyAfter,
+            &[crate::barriers::Buffer::copy_after(&buffer, crate::barriers::ACCESS_COPY_DEST)],
+        );
         return Ok(());
     }
     let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;
@@ -2475,6 +2532,15 @@ pub(crate) struct ValueWait {
 }
 
 impl ValueWait {
+    #[cfg(test)]
+    pub(crate) fn for_test(address: u64) -> Self {
+        Self { address, comparison: 0, reference: 0, mask: None }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_address(&self) -> u64 {
+        self.address
+    }
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not
