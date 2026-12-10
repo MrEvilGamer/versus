@@ -681,14 +681,28 @@ fn disjoint(from: usize, to: usize, own: &[(usize, usize)]) -> bool {
     own.get(i).is_none_or(|&(a, _)| a >= to)
 }
 
+/// Whether pad/gap fill is allowed at all, mirroring main's heapfeed
+/// coalescing disable: only once the card's own ranges are registered
+/// (`!own.is_empty()`, after the first frame-heap flip registers the
+/// GPU-written heaps) and while the heap check is not active
+/// (`check_active`: under diagnostics, `model.is_some()`; otherwise
+/// false). Before registration `disjoint` alone is vacuously true and
+/// `trim_queued` cannot trim GPU-written ranges not yet known, so
+/// unannounced pad/gap title reads must not be filled.
+fn fill_allowed(own: &[(usize, usize)], check_active: bool) -> bool {
+    !own.is_empty() && !check_active
+}
+
 /// The pad a copy of `len` bytes ending at title address `to` may add: the
 /// cut's bytes past `len` ([`Staging::piece`]), taken from title memory too,
 /// when they lie within the fed heap `[.., end)` and outside the ranges the
-/// card alone writes `own`. Queued with the copy, they make its upload piece
+/// card alone writes `own`, and only once those ranges are registered
+/// (`own` non-empty: see [`fill_allowed`]). Queued with the copy, they make
+/// its upload piece
 /// and its destination both end on the piece's bound, so a copy that begins
 /// there coalesces with it.
 fn pad_fillable(len: u64, to: usize, end: usize, own: &[(usize, usize)]) -> Option<usize> {
-    if len == 0 {
+    if len == 0 || own.is_empty() {
         return None;
     }
     let pad = (Staging::piece(len) - len) as usize;
@@ -716,7 +730,7 @@ fn gap_fillable(
     end: usize,
     own: &[(usize, usize)],
 ) -> Option<usize> {
-    if at <= last || last_arena.is_none() || !Staging::from_arena(piece_len) {
+    if at <= last || last_arena.is_none() || own.is_empty() || !Staging::from_arena(piece_len) {
         return None;
     }
     let gap = at - last;
@@ -876,7 +890,7 @@ impl Feed {
                     std::ptr::copy_nonoverlapping(self.block_buf.as_ptr(), data, block_len);
                 }
             }
-            self.push_queued(buffer, offset, arena, block.start, block_len as u64);
+            self.push_queued(buffer, offset, arena, block.start, block_len as u64, 0);
         }
         writes.clear();
         if writes.capacity() > 65536 {
@@ -996,12 +1010,27 @@ impl Feed {
         }
         let len = byte_len as u64;
         let end = self.heap.as_ref().map_or(to, |h| h.end);
+        // Mirror main's coalescing disable: pad/gap fill is off while
+        // `cards_own` is empty (before the first frame-heap flip) or
+        // while the heap check is active, so CPU-side pad/gap reads can
+        // never overwrite GPU-owned ranges not yet known to `trim_queued`.
+        let check_active = {
+            #[cfg(feature = "diagnostics")]
+            {
+                self.model.is_some()
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                false
+            }
+        };
+        let fill = fill_allowed(&self.cards_own, check_active);
         // The gap before this copy is cut first, so that its upload and its
         // destination both continue the copy queued before it: kept only if
         // the announced piece's cut then joins it ([`gap_joins`]) and it
         // continues that copy ([`gap_continues`]).
         let mut gap: Option<(usize, Piece)> = None;
-        if let Some(last) = self.queued.last() {
+        if fill && let Some(last) = self.queued.last() {
             let last_end = start + last.at as usize + last.len as usize;
             if let Some(gap_len) =
                 gap_to_cut(made.is_some(), last.arena, last_end, from, len, start, end, &self.cards_own)
@@ -1036,7 +1065,7 @@ impl Feed {
         }
         // The cut's pad, filled with the title's bytes there when it may be
         // (it makes the copy after it coalesce).
-        let pad = if arena.is_some() { pad_fillable(len, to, end, &self.cards_own) } else { None };
+        let pad = if fill && arena.is_some() { pad_fillable(len, to, end, &self.cards_own) } else { None };
         self.queue_piece(start, from, to, pad, buffer, offset, data, arena);
         Ok(())
     }
@@ -1056,6 +1085,10 @@ impl Feed {
     ) {
         let len = to - from;
         let queued = (len + pad.unwrap_or(0)) as u64;
+        // With the check: taken into the model, and from there into the
+        // upload memory (write-combined: not read back).
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..from - start + queued as usize];
             take(from, beside.as_mut_ptr(), len);
             if let Some(pad) = pad {
@@ -1148,7 +1181,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, end, start, end, &mut made) {
+        if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -1389,7 +1422,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, heap_end, a, b, &mut made) {
+                match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
