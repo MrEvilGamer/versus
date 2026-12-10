@@ -2230,6 +2230,9 @@ impl Sent {
         }
         let changed = &values[range.clone()];
         add(N::RootConstants, 1);
+        if compute && values.len() >= 51 && crate::rr::ready() {
+            crate::rr::note_view(values);
+        }
         let (l, count, offset) = (&list.list, changed.len() as u32, range.start as u32);
         // SAFETY: the caller covers the parameter. Words outside the span are
         // already set on this list for this signature and bind point.
@@ -2952,6 +2955,18 @@ impl State {
             )
         };
         self.scratch.rtvs = rtvs;
+        if crate::rr::gbuffer::active() {
+            let slots: Vec<(usize, u32)> = self
+                .target_views
+                .iter()
+                .map(|record| {
+                    let format = record.desc().map_or(0, |d| d.Format.0 as u32);
+                    (record.resource as usize, format)
+                })
+                .collect();
+            let depth_format = self.depth_view.and_then(|record| record.depth_desc()).map_or(0, |d| d.Format.0 as u32);
+            crate::rr::gbuffer::bound(&slots, self.depth, depth_format);
+        }
     }
 
     /// The bound targets for a zone's name (`crate::cardzones`): the size

@@ -48,6 +48,9 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// DLSS Ray Reconstruction in place of Super Resolution
+    /// (`larp_gpu::rr`): 0 off, 1 on.
+    RayReconstruction,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -82,6 +85,7 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::RayReconstruction => Some("off"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
@@ -103,6 +107,7 @@ impl Target {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::RayReconstruction
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -438,6 +443,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "ray_reconstruction",
+        page: Page::Picture,
+        label: "Ray Reconstruction",
+        about: "Use DLSS to denoise ray-traced reflections and shadows. Requires nvngx_dlssd.dll. The title's spatial filters are configured at startup.",
+        target: Target::RayReconstruction,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_RR"),
     },
     Setting {
         key: "reflex",
