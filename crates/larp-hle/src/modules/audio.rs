@@ -19,7 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -1229,6 +1229,131 @@ fn voice_log(xma: &Xma) {
     }
 }
 
+/// Whether the sound threads go into Windows' class for sound threads
+/// (`LARP_SOUND_THREADS=0`: no, every thread at the priority it had).
+///
+/// On the console the sound hardware and a core of its own keep the mixer on
+/// time. Here the title's mixer, what paces it and our XMA decoder are a few
+/// threads among dozens on cores that are all busy (an i5-9600K: six, at 98 %
+/// in play), and the title sets a dozen of its own threads to the highest of
+/// the ordinary priorities. A mixer that waits its turn for a core hands
+/// Windows its sound late, and the output stops and starts every few
+/// milliseconds: a fast, rough stutter. Measured on an i5-9600K at 17 frames
+/// a second: 130 to 190 holes of 10 ms in 10 s of the title's own output at
+/// normal priority, 6 to 22 in this class.
+pub(crate) fn sound_threads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SOUND_THREADS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// A thread's place in Windows' class for sound threads, and the pacer place
+/// it holds if any. Dropped, it leaves the class
+/// (`AvRevertMmThreadCharacteristics`) and gives the pacer place back; kept
+/// with [`keep_sound_class`], that happens when the thread exits.
+pub(crate) struct SoundClass {
+    handle: usize,
+    revert: fn(usize),
+    place: Option<&'static AtomicU32>,
+}
+
+impl SoundClass {
+    /// Gives a place of `places` back when dropped.
+    pub(crate) fn holding(mut self, places: &'static AtomicU32) -> Self {
+        self.place = Some(places);
+        self
+    }
+
+    /// A place that runs `revert` instead of leaving Windows' class.
+    #[cfg(test)]
+    pub(crate) fn fake(revert: fn(usize)) -> Self {
+        Self {
+            handle: 0,
+            revert,
+            place: None,
+        }
+    }
+}
+
+impl Drop for SoundClass {
+    fn drop(&mut self) {
+        (self.revert)(self.handle);
+        if let Some(places) = self.place {
+            places.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn leave_sound_class(handle: usize) {
+    use windows_sys::Win32::System::Threading::AvRevertMmThreadCharacteristics;
+    // SAFETY: a handle `AvSetMmThreadCharacteristicsW` gave this thread.
+    unsafe { AvRevertMmThreadCharacteristics(handle as _) };
+}
+
+/// Puts the calling thread in Windows' class for sound threads ("Pro
+/// Audio", which runs above every thread of a game); None if Windows
+/// refused.
+pub(crate) fn sound_class() -> Option<SoundClass> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+        let name: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+        let mut index = 0u32;
+        // SAFETY: a null-terminated name and an output for the task index.
+        let handle = unsafe { AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index) };
+        (!handle.is_null()).then(|| SoundClass {
+            handle: handle as usize,
+            revert: leave_sound_class,
+            place: None,
+        })
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+thread_local! {
+    static SOUND_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The calling thread's places in the sound class, left at its exit.
+    static SOUND_CLASSES: std::cell::RefCell<Vec<SoundClass>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps `class` until the calling thread exits (now, if it is exiting).
+pub(crate) fn keep_sound_class(class: SoundClass) {
+    let _ = SOUND_CLASSES.try_with(|classes| classes.borrow_mut().push(class));
+}
+
+/// Puts the calling thread in the sound class with `put` and keeps it there,
+/// unless it is in already: a thread that both works on the sound and paces
+/// it ([`sound_thread_seen`] and the waits' pacer) registers once, and `put`
+/// (which may take a pacer place) is not run again. Whether it is in.
+pub(crate) fn join_sound_class_once(put: impl FnOnce() -> Option<SoundClass>) -> bool {
+    if SOUND_CLASSES.try_with(|classes| !classes.borrow().is_empty()).unwrap_or(false) {
+        return true;
+    }
+    put().map(keep_sound_class).is_some()
+}
+
+/// The calling thread of the title works on its sound: it takes decoded
+/// sound out of the rings (its mixer) or queues packets for the audio
+/// decoder. From now on it runs in Windows' class for sound threads.
+pub(crate) fn sound_thread_seen() {
+    if SOUND_THREAD.replace(true) || !sound_threads() {
+        return;
+    }
+    let class = join_sound_class_once(sound_class);
+    #[cfg(windows)]
+    // SAFETY: the current thread's id.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    #[cfg(not(windows))]
+    let thread = 0u32;
+    tracing::info!(
+        thread,
+        class,
+        "a thread of the title works on its sound: in Windows' class for sound threads"
+    );
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
 /// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal), above the GPU's
@@ -1245,19 +1370,32 @@ fn wake_decoder() {
     static PARKED: AtomicBool = AtomicBool::new(false);
     static DIRTY: AtomicBool = AtomicBool::new(false);
     let Some(thread) = DECODER.get_or_init(|| {
-        let priority = std::env::var("LARP_XMA_PRIORITY")
+        let asked = std::env::var("LARP_XMA_PRIORITY")
             .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(1, |p| p.clamp(-2, 2));
-        tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
+            .and_then(|v| v.trim().parse::<i32>().ok());
+        let priority = asked.map_or(1, |p| p.clamp(-2, 2));
+        // Not asked for: Windows' class for sound threads (`sound_threads`).
+        let classed = asked.is_none() && sound_threads();
+        tracing::info!(priority, classed, "XMA decoder: thread (LARP_XMA_PRIORITY)");
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
+                // The priority (+1 by default) is set before the thread joins
+                // the sound class. Keep that order: `SetThreadPriority` after
+                // joining sets a base priority that MMCSS does not raise again,
+                // so the decoder would drop out of Pro Audio's range. If the
+                // class is refused, the thread still keeps its +1.
                 #[cfg(windows)]
-                if priority != 0 {
+                {
                     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                    // SAFETY: this thread's own priority.
-                    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                    if priority != 0 {
+                        // SAFETY: this thread's own priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                    }
+                    if classed {
+                        let class = sound_class().map(keep_sound_class).is_some();
+                        tracing::info!(class, priority, "XMA decoder: sound class, keeps its priority");
+                    }
                 }
                 let mut busy = Vec::new();
                 loop {
@@ -1316,7 +1454,10 @@ fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
                 }
             }
         }
-        ADVANCE_XMA_READ => xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0)),
+        ADVANCE_XMA_READ => {
+            sound_thread_seen();
+            xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0))
+        }
         _ => return false,
     }
     true
