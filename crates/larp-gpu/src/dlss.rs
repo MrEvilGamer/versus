@@ -1907,21 +1907,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 set_eval_common(
                     &map, color, out, depth, vectors, exposure, jitter, scale, reset, render, pre_exposure, frame_ms,
                 );
-                map.set_resource(c"DiffuseAlbedo", guides.albedo.as_raw());
-                map.set_resource(c"SpecularAlbedo", guides.specular.as_raw());
-                map.set_resource(c"Normals", guides.normals.as_raw());
-                if let Some(r) = guides.roughness.as_ref() {
-                    map.set_resource(c"Roughness", r.as_raw());
-                }
-                if let Some(h) = guides.hit.as_ref() {
-                    map.set_resource(c"SpecularHitDistance", h.as_raw());
-                }
-                if let Some(r) = guides.reactive.as_ref() {
-                    map.set_resource(c"Reactive", r.as_raw());
-                }
-                if let Some(m) = guides.specular_mv.as_ref() {
-                    map.set_resource(c"SpecularMotionVectors", m.as_raw());
-                }
+                map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
+                map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
+                map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
+                // NGX keeps the last value a name was given: a guide this frame lacks is cleared.
+                let or_null = |r: Option<&ID3D12Resource>| r.map_or(std::ptr::null_mut(), Interface::as_raw);
+                map.set_resource(c"GBuffer.Roughness", or_null(guides.roughness.as_ref()));
+                map.set_resource(c"DLSSD.SpecularHitDistance", or_null(guides.hit.as_ref()));
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", or_null(guides.reactive.as_ref()));
+                map.set_resource(c"GBuffer.SpecularMvec", or_null(guides.specular_mv.as_ref()));
                 let matrices = guides.view.and_then(|v| {
                     view_to_clip(
                         [read(desc, 0x19C), read(desc, 0x1A0)],
@@ -1933,10 +1927,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 });
                 let result = {
                     let _held = lock();
-                    if let Some((world_to_view, clip)) = matrices.as_ref() {
-                        map.set_pointer(c"WorldToView", world_to_view.as_ptr().cast());
-                        map.set_pointer(c"ViewToClip", clip.as_ptr().cast());
-                    }
+                    let (world_to_view, clip) = matrices
+                        .as_ref()
+                        .map_or((std::ptr::null(), std::ptr::null()), |(w, c)| (w.as_ptr().cast(), c.as_ptr().cast()));
+                    map.set_pointer(c"WorldToViewMatrix", world_to_view);
+                    map.set_pointer(c"ViewToClipMatrix", clip);
                     // SAFETY: an open host list, a live feature and its map.
                     let result = unsafe { (ngx.evaluate)(raw, f.handle as *const c_void, map.params, std::ptr::null()) };
                     f.history.evaluated(dispatch, result);
