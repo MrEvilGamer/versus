@@ -609,6 +609,14 @@ fn a_written_entry_is_appended_to_the_index_by_the_writer() {
 }
 
 #[test]
+fn a_manifest_change_alone_is_a_save() {
+    assert!(!save_due(false, false, 7, 7));
+    assert!(save_due(true, false, 7, 7), "the list of creations changed");
+    assert!(save_due(false, true, 7, 7), "names learned on a warm start are saved");
+    assert!(save_due(false, false, 8, 7), "entries were written");
+}
+
+#[test]
 fn retained_cap_reads_megabytes_with_a_default() {
     assert_eq!(retained_cap(None), RETAINED_MB_DEFAULT << 20);
     assert_eq!(retained_cap(Some("not a number")), RETAINED_MB_DEFAULT << 20);
