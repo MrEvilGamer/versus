@@ -207,6 +207,16 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
   the walk tests, with the walk's comparison (a dword the program loads from its constants, or a literal in
   its code), ends the query with `Abort()` there, and gives the code after it the count and the cap flag the
   walk leaves. Each file's header has its sites' caps and the console addresses of their compares.
+- Forced opaque: a source with `#ifdef LARP_OPAQUE_RAYS` (the programs listed in
+  `apps/larp/tests/opaque_ray_queries.rs`) is built a second time with it defined, into `nvidia-opaque/` (and its
+  `heap-2097152/`). In that build every ray is traced with `RAY_FLAG_FORCE_OPAQUE`: `OPAQUE_RAYS(flags)` in the
+  query's template flags and `force_opaque(flags)` for `TraceRayInline`, which also clear
+  `RAY_FLAG_FORCE_NON_OPAQUE` (the template's and the call's flags are combined, and the two together are not
+  allowed); without it both leave the flags as they are. The layer takes that build on an NVIDIA adapter under
+  native Windows, `LARP_OPAQUE_RAYS=1` or `0` deciding instead (`docs/environment-variables.md`). Their
+  non-opaque candidate walks hung an RTX 4080 (`DXGI_ERROR_DEVICE_HUNG`, `#486`); opaque, the walk gives back no
+  triangle candidate and the candidate loop does not run, and alpha-tested geometry is opaque to these rays. A
+  replacement made again for one of them keeps this, or the test fails.
 
 ### The hit triangle's positions
 

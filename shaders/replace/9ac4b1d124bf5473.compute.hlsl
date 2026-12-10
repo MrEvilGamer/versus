@@ -205,6 +205,23 @@
 
 #include "view_heap_layout.hlsli"
 
+// Built twice (apps/larp/build.rs): as here, and with LARP_OPAQUE_RAYS defined into nvidia-opaque\, which
+// the layer takes on an NVIDIA adapter (LARP_OPAQUE_RAYS=0 or 1 in the environment decides instead). With
+// it every ray of this program is traced with all geometry opaque: RAY_FLAG_FORCE_OPAQUE, and no
+// FORCE_NON_OPAQUE (the template's and the call's flags are combined, and the two together are not
+// allowed); OPAQUE_RAYS sets the template's, force_opaque the call's. The hardware walk then gives back no
+// triangle candidate, so the candidate loop does not run. Non-opaque candidate walks of this program hung
+// an RTX 4080 (DXGI_ERROR_DEVICE_HUNG, #486). Without it both leave the flags as they are, and the DXIL is
+// the same as before; with it, the same as the build tested on the RTX 4080 (#3813).
+#ifdef LARP_OPAQUE_RAYS
+#define OPAQUE_RAYS(f) (((f) & ~2u) | 1u)
+uint force_opaque(uint f) { return OPAQUE_RAYS(f); }
+#else
+#define OPAQUE_RAYS(f) (f)
+#define force_opaque(f) (f)
+#endif
+
+
 static uint _583;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -234,9 +251,9 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _47[512];
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _1116;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1416;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1606;
+static RayQuery<OPAQUE_RAYS(RAY_FLAG_CULL_BACK_FACING_TRIANGLES)> _1116;
+static RayQuery<OPAQUE_RAYS(RAY_FLAG_FORCE_NON_OPAQUE)> _1416;
+static RayQuery<OPAQUE_RAYS(RAY_FLAG_FORCE_NON_OPAQUE)> _1606;
 
 void comp_main()
 {
@@ -813,7 +830,7 @@ void comp_main()
                                 {
                                     RayDesc _6ident = {float3(_1108, _1109, _1101), 0.0f, float3(_457, _468, _473), _1113};
                                     // Site 1 (console entry 0x8d0): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xda; its candidate body runs in the Proceed() loop.
-                                    _1116.TraceRayInline(_36, 16u, 218u, _6ident);
+                                    _1116.TraceRayInline(_36, force_opaque(16u), 218u, _6ident);
                                 }
                                 uint _1153;
                                 uint _1155;
@@ -1384,7 +1401,7 @@ void comp_main()
                             {
                                 RayDesc _7ident = {float3(_651, _654, _657), 0.0f, float3(_457, _468, _473), 10000.0f};
                                 // Site 2 (console entry 0x1818): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                _1416.TraceRayInline(_37, 2u, 255u, _7ident);
+                                _1416.TraceRayInline(_37, force_opaque(2u), 255u, _7ident);
                             }
                             uint _1451;
                             _1451 = 1176256512u;
@@ -1561,7 +1578,7 @@ void comp_main()
                                 {
                                     RayDesc _8ident = {float3(_651, _654, _657), 0.0f, float3(_457, _468, _473), 10000.0f};
                                     // Site 3 (console entry 0x2200): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                    _1606.TraceRayInline(_37, 2u, 255u, _8ident);
+                                    _1606.TraceRayInline(_37, force_opaque(2u), 255u, _8ident);
                                 }
                                 uint _1640;
                                 _1640 = 1176256512u;
