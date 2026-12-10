@@ -1743,6 +1743,29 @@ fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -
 
 /// The parameters every upscaler evaluation sets, whichever feature runs.
 #[allow(clippy::too_many_arguments)]
+/// The guides one evaluation binds, under the names NGX reads them. NGX keeps
+/// the last value a name was given, so a guide this frame lacks is bound as
+/// null: leaving it out would denoise with the previous frame's texture.
+fn guide_bindings(
+    albedo: *mut c_void,
+    specular: *mut c_void,
+    normals: *mut c_void,
+    roughness: Option<*mut c_void>,
+    hit: Option<*mut c_void>,
+    reactive: Option<*mut c_void>,
+    specular_mv: Option<*mut c_void>,
+) -> [(&'static std::ffi::CStr, *mut c_void); 7] {
+    [
+        (c"DLSS.Input.DiffuseAlbedo", albedo),
+        (c"DLSS.Input.SpecularAlbedo", specular),
+        (c"GBuffer.Normals", normals),
+        (c"GBuffer.Roughness", roughness.unwrap_or(std::ptr::null_mut())),
+        (c"DLSSD.SpecularHitDistance", hit.unwrap_or(std::ptr::null_mut())),
+        (c"DLSS.Input.Bias.Current.Color.Mask", reactive.unwrap_or(std::ptr::null_mut())),
+        (c"GBuffer.SpecularMvec", specular_mv.unwrap_or(std::ptr::null_mut())),
+    ]
+}
+
 fn set_eval_common(
     map: &Map,
     color: *mut c_void,
@@ -1907,15 +1930,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 set_eval_common(
                     &map, color, out, depth, vectors, exposure, jitter, scale, reset, render, pre_exposure, frame_ms,
                 );
-                map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
-                map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
-                map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
-                // NGX keeps the last value a name was given: a guide this frame lacks is cleared.
-                let or_null = |r: Option<&ID3D12Resource>| r.map_or(std::ptr::null_mut(), Interface::as_raw);
-                map.set_resource(c"GBuffer.Roughness", or_null(guides.roughness.as_ref()));
-                map.set_resource(c"DLSSD.SpecularHitDistance", or_null(guides.hit.as_ref()));
-                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", or_null(guides.reactive.as_ref()));
-                map.set_resource(c"GBuffer.SpecularMvec", or_null(guides.specular_mv.as_ref()));
+                for (name, value) in guide_bindings(
+                    guides.albedo.as_raw(),
+                    guides.specular.as_raw(),
+                    guides.normals.as_raw(),
+                    guides.roughness.as_ref().map(Interface::as_raw),
+                    guides.hit.as_ref().map(Interface::as_raw),
+                    guides.reactive.as_ref().map(Interface::as_raw),
+                    guides.specular_mv.as_ref().map(Interface::as_raw),
+                ) {
+                    map.set_resource(name, value);
+                }
                 let matrices = guides.view.and_then(|v| {
                     view_to_clip(
                         [read(desc, 0x19C), read(desc, 0x1A0)],
@@ -2056,10 +2081,78 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{History, guide_bindings, parse_negate_jitter, parse_preset};
+    use std::ffi::c_void;
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    /// A stand-in for a live D3D12 resource: only its address is read.
+    fn guide(address: usize) -> *mut c_void {
+        address as *mut c_void
+    }
+
+    #[test]
+    fn a_guide_a_frame_lacks_is_bound_as_null_not_the_last_frames_texture() {
+        let (albedo, specular, normals) = (guide(0x1000), guide(0x2000), guide(0x3000));
+        let (roughness, hit, reactive, specular_mv) =
+            (guide(0x4000), guide(0x5000), guide(0x6000), guide(0x7000));
+        // A frame with every guide the conversion can produce.
+        let full = guide_bindings(
+            albedo,
+            specular,
+            normals,
+            Some(roughness),
+            Some(hit),
+            Some(reactive),
+            Some(specular_mv),
+        );
+        assert!(full.iter().all(|(_, value)| !value.is_null()), "a present guide was bound as null");
+        // The next frame lacks four of them: each must be nulled, not left at
+        // the pointer the frame before gave that name.
+        let partial = guide_bindings(albedo, specular, normals, None, None, None, None);
+        for (name, value) in partial {
+            let name = name.to_str().expect("a guide name is ASCII");
+            let optional = matches!(
+                name,
+                "GBuffer.Roughness"
+                    | "DLSSD.SpecularHitDistance"
+                    | "DLSS.Input.Bias.Current.Color.Mask"
+                    | "GBuffer.SpecularMvec"
+            );
+            if optional {
+                assert!(value.is_null(), "{name} kept the previous frame's guide");
+            } else {
+                assert!(!value.is_null(), "{name} lost a guide the frame had");
+            }
+        }
+    }
+
+    #[test]
+    fn the_guides_are_bound_under_the_names_ngx_reads() {
+        let bindings = guide_bindings(
+            guide(0x1000),
+            guide(0x2000),
+            guide(0x3000),
+            Some(guide(0x4000)),
+            Some(guide(0x5000)),
+            Some(guide(0x6000)),
+            Some(guide(0x7000)),
+        );
+        let names: Vec<&str> = bindings.iter().map(|(name, _)| name.to_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            [
+                "DLSS.Input.DiffuseAlbedo",
+                "DLSS.Input.SpecularAlbedo",
+                "GBuffer.Normals",
+                "GBuffer.Roughness",
+                "DLSSD.SpecularHitDistance",
+                "DLSS.Input.Bias.Current.Color.Mask",
+                "GBuffer.SpecularMvec",
+            ]
+        );
+    }
 
     #[test]
     fn negate_jitter_flag_trims_environment_whitespace() {
