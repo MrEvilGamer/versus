@@ -3299,29 +3299,49 @@ mod tests {
     }
 
     #[test]
+    fn pad_and_gap_fill_refused_before_registration_and_while_check_active() {
+        let (start, end) = (0x1000, 0x2000);
+        let registered = [(0x1F80, 0x1FA0)];
+        // Before first registration `cards_own` is empty: `disjoint` is
+        // vacuously true, so pad/gap fill must be refused outright.
+        assert_eq!(pad_fillable(20, 0x1FE0, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1100, 0x100, start, end, &[]), None);
+        assert_eq!(gap_to_cut(false, Some(0), 0x1000, 0x1100, 0x100, start, end, &[]), None);
+        assert!(!fill_allowed(&[], false));
+        // HEAP_CHECK active (mirroring main: `model.is_some()` under
+        // diagnostics) refuses fill even once registered.
+        assert!(!fill_allowed(&registered, true));
+        assert!(!fill_allowed(&[], true));
+        // Registered non-empty and check inactive: allowed as before.
+        assert!(fill_allowed(&registered, false));
+        assert_eq!(pad_fillable(20, 0x1FE0, end, &registered), Some(12));
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1100, 0x100, start, end, &registered), Some(0x100));
+    }
+
+    #[test]
     fn gap_fill_only_aligned_arena_backed_small_gaps_inside_the_heap_and_outside_the_card_own() {
         let (start, end) = (0x1000, 0x10000);
         // 4096 bytes (the most): filled; one more: not.
-        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, 0x100, start, end, &[]), Some(0x1000));
-        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2001, 0x100, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, 0x100, start, end, &[(0xF000, 0xF100)]), Some(0x1000));
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2001, 0x100, start, end, &[(0xF000, 0xF100)]), None);
         // Not on the cut's bound: its cut is longer than the gap, so the pad
         // would lie over the next copy's destination (never filled).
-        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1011, 0x100, start, end, &[]), None);
-        assert_eq!(gap_fillable(Some(0), 0x1000, 0x101F, 0x100, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1011, 0x100, start, end, &[(0xF000, 0xF100)]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x101F, 0x100, start, end, &[(0xF000, 0xF100)]), None);
         // The copy before the gap is a buffer of its own: nothing to coalesce with.
-        assert_eq!(gap_fillable(None, 0x1000, 0x2000, 0x100, start, end, &[]), None);
+        assert_eq!(gap_fillable(None, 0x1000, 0x2000, 0x100, start, end, &[(0xF000, 0xF100)]), None);
         // The copy after the gap is a buffer of its own (over `ARENA_PIECE_MOST`): the gap cannot join it.
-        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, (4 << 20) + 1, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, (4 << 20) + 1, start, end, &[(0xF000, 0xF100)]), None);
         // At `ARENA_PIECE_MOST` it is still an arena piece: filled.
-        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, 4 << 20, start, end, &[]), Some(0x1000));
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, 4 << 20, start, end, &[(0xF000, 0xF100)]), Some(0x1000));
         // Meets the card's own.
         assert_eq!(gap_fillable(Some(0), 0x1000, 0x1800, 0x100, start, end, &[(0x1500, 0x1600)]), None);
         // Clear of it.
         assert_eq!(gap_fillable(Some(0), 0x1000, 0x1800, 0x100, start, end, &[(0x1900, 0x1A00)]), Some(0x800));
         // Outside the heap, or nothing to fill.
-        assert_eq!(gap_fillable(Some(0), 0x0800, 0x1000, 0x100, start, end, &[]), None);
-        assert_eq!(gap_fillable(Some(0), 0xFF00, 0x10010, 0x100, start, end, &[]), None);
-        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1000, 0x100, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x0800, 0x1000, 0x100, start, end, &[(0xF000, 0xF100)]), None);
+        assert_eq!(gap_fillable(Some(0), 0xFF00, 0x10010, 0x100, start, end, &[(0xF000, 0xF100)]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1000, 0x100, start, end, &[(0xF000, 0xF100)]), None);
     }
 
     #[test]
@@ -3404,7 +3424,7 @@ mod tests {
                 self.queue_cut(offset, (from - self.start) as u64, (to - from) as u64, pad);
             }
         }
-        let mut sim = Sim { start: 0x1000, end: 0x2000, own: Vec::new(), queued: Vec::new(), used: 0, waiting: 0 };
+        let mut sim = Sim { start: 0x1000, end: 0x2000, own: vec![(0x1FF0, 0x2000)], queued: Vec::new(), used: 0, waiting: 0 };
         // 16 bytes: no pad.
         sim.announce(0x1010, 0x1020);
         // 20 bytes: 12 of pad, which the next announcement begins on.
@@ -3425,9 +3445,9 @@ mod tests {
     fn a_gap_that_does_not_join_is_given_back() {
         let (start, end) = (0x1000, 0x2000);
         // 25 bytes of gap: not on the cut's bound, so not filled at all now.
-        assert_eq!(gap_fillable(Some(0), 0x1020, 0x1039, 0x100, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1020, 0x1039, 0x100, start, end, &[(0xF000, 0xF100)]), None);
         // 32 bytes: the cut is all of it, and the piece begins where it ends.
-        let gap = gap_fillable(Some(0), 0x1020, 0x1040, 0x100, start, end, &[]).unwrap();
+        let gap = gap_fillable(Some(0), 0x1020, 0x1040, 0x100, start, end, &[(0xF000, 0xF100)]).unwrap();
         assert_eq!(gap, 0x20);
         assert!(gap_joins(Some(0), 0x10, gap as u64, Some(0), 0x10 + Staging::piece(gap as u64)));
         // The announced piece rolled over into another arena: given back.
@@ -3477,16 +3497,16 @@ mod tests {
         let (start, end) = (0x1000, 0x10000);
         // An aligned gap inside the heap, after an arena copy: cut when there
         // is no made buffer (a rollover cut is given back if it does not join).
-        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, 0x100, start, end, &[]), Some(0x1000));
-        assert_eq!(gap_to_cut(false, Some(0), 0x1000, 0x2000, 0x100, start, end, &[]), Some(0x1000));
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, 0x100, start, end, &[(0xF000, 0xF100)]), Some(0x1000));
+        assert_eq!(gap_to_cut(false, Some(0), 0x1000, 0x2000, 0x100, start, end, &[(0xF000, 0xF100)]), Some(0x1000));
         // With upload memory made for the copy after it, the gap is not cut:
         // the cut would come from made (a new arena, or one of its own), never
         // continuing the copy queued last, and made would be spent on a gap
         // then given back.
-        assert_eq!(gap_to_cut(true, Some(0), 0x1000, 0x2000, 0x100, start, end, &[]), None);
+        assert_eq!(gap_to_cut(true, Some(0), 0x1000, 0x2000, 0x100, start, end, &[(0xF000, 0xF100)]), None);
         // Whatever the gap: made is never cut for it.
-        assert_eq!(gap_to_cut(true, None, 0x1000, 0x2000, 0x100, start, end, &[]), None);
-        assert_eq!(gap_to_cut(true, Some(0), 0x1000, 0x1011, 0x100, start, end, &[]), None);
+        assert_eq!(gap_to_cut(true, None, 0x1000, 0x2000, 0x100, start, end, &[(0xF000, 0xF100)]), None);
+        assert_eq!(gap_to_cut(true, Some(0), 0x1000, 0x1011, 0x100, start, end, &[(0xF000, 0xF100)]), None);
     }
 
     #[test]
@@ -3597,7 +3617,7 @@ mod tests {
                 runs
             }
         }
-        let mut sim = Sim { start: 0x1000, end: 0x2000, own: Vec::new(), queued: Vec::new(), used: 0 };
+        let mut sim = Sim { start: 0x1000, end: 0x2000, own: vec![(0x1FF0, 0x2000)], queued: Vec::new(), used: 0 };
         sim.announce(0x1020, 0x1034);
         sim.announce(0x1034, 0x1048);
         assert_eq!(sim.runs(), 1, "one run: {:?}", sim.queued.iter().map(|e| (e.at, e.len)).collect::<Vec<_>>());
@@ -3691,7 +3711,7 @@ mod tests {
                 runs
             }
         }
-        let mut sim = Sim { start: 0x1000, end: 0x2000, own: Vec::new(), queued: Vec::new(), used: 0 };
+        let mut sim = Sim { start: 0x1000, end: 0x2000, own: vec![(0x1FF0, 0x2000)], queued: Vec::new(), used: 0 };
         sim.announce(0x1020, 0x1034);
         sim.announce(0x1040, 0x1054);
         assert_eq!(sim.queued.len(), 1, "one copy");
