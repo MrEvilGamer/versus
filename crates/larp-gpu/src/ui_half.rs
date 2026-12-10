@@ -37,6 +37,9 @@ pub(crate) const HALF: (u64, u32) = (1920, 1080);
 /// RGBA8 UNORM, render target and unordered access.
 const FORMAT: u32 = 28;
 const TARGET_UNORDERED: u32 = 5;
+/// R32G8X24 typeless, depth target only.
+const DEPTH_FORMAT: u32 = 19;
+const DEPTH: u32 = 2;
 
 /// Whether any copy was halved: draws look no further while none is.
 static ANY: AtomicBool = AtomicBool::new(false);
@@ -90,6 +93,53 @@ pub(crate) fn wanted_now(
             flags,
             mips,
             at,
+            crate::cardmem::share_pool(),
+            crate::output_mode::fits(HALF.0 as u32, HALF.1),
+            crate::hud_layout::virtual_hud() || larp_core::NATIVE_OUTPUT.get().is_some(),
+        )
+}
+
+/// Whether a host copy of `width` x `height` in `format` with `flags`
+/// and `mips` levels is a 4K depth and stencil target (32-bit depth,
+/// 8-bit stencil; depth only) made half size with the interface targets,
+/// under the same conditions ([`wanted`]). The caller asks only for one
+/// outside the alias pool: the interface draws with the pool's, and the
+/// other one was never bound in the runs measured (cutscenes, menus).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn depth_wanted(
+    width: u64,
+    height: u32,
+    format: u32,
+    flags: u32,
+    mips: u16,
+    shares: bool,
+    fits: bool,
+    layout: bool,
+) -> bool {
+    (width, height) == FULL
+        && format == DEPTH_FORMAT
+        && flags & 7 == DEPTH
+        && mips == 1
+        && shares
+        && fits
+        && !layout
+}
+
+/// As [`depth_wanted`], asking the card, the output and the HUD layout.
+pub(crate) fn depth_wanted_now(
+    width: u64,
+    height: u32,
+    format: u32,
+    flags: u32,
+    mips: u16,
+) -> bool {
+    (width, height) == FULL
+        && depth_wanted(
+            width,
+            height,
+            format,
+            flags,
+            mips,
             crate::cardmem::share_pool(),
             crate::output_mode::fits(HALF.0 as u32, HALF.1),
             crate::hud_layout::virtual_hud() || larp_core::NATIVE_OUTPUT.get().is_some(),
@@ -174,6 +224,18 @@ mod tests {
         assert!(!wanted(3840, 2160, 28, 1, 1, 0, true, true, false));
         assert!(!wanted(3840, 2160, 28, 5, 2, 0, true, true, false));
         assert!(!wanted(1920, 1080, 28, 5, 1, 0, true, true, false));
+    }
+
+    #[test]
+    fn the_interface_depth_target_is_halved_with_the_targets() {
+        assert!(depth_wanted(3840, 2160, 19, 2, 1, true, true, false));
+        assert!(!depth_wanted(3840, 2160, 19, 2, 1, false, true, false));
+        assert!(!depth_wanted(3840, 2160, 19, 2, 1, true, false, false));
+        assert!(!depth_wanted(3840, 2160, 19, 2, 1, true, true, true));
+        // Unordered access, another format, another size.
+        assert!(!depth_wanted(3840, 2160, 19, 6, 1, true, true, false));
+        assert!(!depth_wanted(3840, 2160, 53, 2, 1, true, true, false));
+        assert!(!depth_wanted(1920, 1080, 19, 2, 1, true, true, false));
     }
 
     #[test]

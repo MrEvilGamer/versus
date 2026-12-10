@@ -2469,6 +2469,16 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    // A 4K depth and stencil target outside the alias pool, half size
+    // with the interface targets (`crate::ui_half`); the one laid out in
+    // the pool, which the interface draws with, keeps its size.
+    let half_depth = in_pool.is_none()
+        && crate::ui_half::depth_wanted_now(d.width, d.height, d.format, d.flags, d.mip_levels);
+    let desc1 = if half_depth {
+        D3D12_RESOURCE_DESC1 { Width: crate::ui_half::HALF.0, Height: crate::ui_half::HALF.1, ..desc1 }
+    } else {
+        desc1
+    };
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -2553,7 +2563,7 @@ fn host_texture(
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            if half {
+            if half || half_depth {
                 crate::ui_half::halved(&t);
             }
             Some((t, casts.into_boxed_slice()))
