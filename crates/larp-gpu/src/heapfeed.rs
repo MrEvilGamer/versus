@@ -1092,6 +1092,10 @@ impl Feed {
             let beside = &mut model[from - start..from - start + queued as usize];
             take(from, beside.as_mut_ptr(), len);
             if let Some(pad) = pad {
+                // SAFETY: `beside` is the model slice for `[from, to + pad)`,
+                // sized `end - start` bytes; `pad` was bounded by
+                // `pad_fillable` to lie inside the fed heap, so `add(len)`
+                // stays inside `beside`'s allocation.
                 take(to, unsafe { beside.as_mut_ptr().add(len) }, pad);
             }
             // SAFETY: `data` is mapped upload memory of the cut's bytes,
