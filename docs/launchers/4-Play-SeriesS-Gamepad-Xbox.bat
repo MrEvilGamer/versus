@@ -19,10 +19,10 @@ set /p "LARP_GAME_DIR="<"%LARP_ROOT%\game-dir.txt"
 if defined LARP_OLD_CP chcp %LARP_OLD_CP% >nul
 set "LARP_GAME_DIR=%LARP_GAME_DIR:"=%"
 if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
-set "LARP_GAME_EXE=%LARP_GAME_DIR%\game_scarlett_master.exe"
+set "LARP_GAME_EXE=%LARP_GAME_DIR%\title.exe"
 
 if not exist "%LARP_GAME_EXE%" (
-    echo ERROR: game_scarlett_master.exe not found at:
+    echo ERROR: title.exe not found at:
     echo   %LARP_GAME_EXE%
     echo Please re-run 1-Select-Game-Folder.bat and pick the correct folder.
     pause

@@ -84,8 +84,8 @@ const KNOWN_ENDS: &[KnownEnd] = &[
     },
     KnownEnd {
         rvas: &[0x2237178, 0x2237320],
-        cause: "the title could not mount its packages: appdata0.rpf is missing, damaged or renamed, or game_scarlett_master.exe is not in the folder of the .rpf files",
-        what_helps: "keep game_scarlett_master.exe in the same folder as appdata0.rpf and the other .rpf files, then run configure.cmd again",
+        cause: "the title could not mount its packages: appdata0.rpf is missing, damaged or renamed, or title.exe is not in the folder of the .rpf files",
+        what_helps: "keep title.exe in the same folder as appdata0.rpf and the other .rpf files, then run configure.cmd again",
     },
     KnownEnd {
         rvas: &[0x1ce6e13, 0x29defb1],
