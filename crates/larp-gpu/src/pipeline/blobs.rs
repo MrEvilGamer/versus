@@ -199,7 +199,8 @@ impl BlobIndex {
             return;
         }
         let mut appending = self.appending.lock().unwrap_or_else(|e| e.into_inner());
-        if appending.is_none() {
+        let opening = appending.is_none();
+        if opening {
             match std::fs::OpenOptions::new().create(true).append(true).open(&self.file) {
                 Ok(file) => *appending = Some(file),
                 Err(e) => {
@@ -214,16 +215,21 @@ impl BlobIndex {
                 }
             }
         }
+        // The previous writer may have stopped before its newline. Empty lines are ignored on read.
+        let separator = if opening { "\n" } else { "" };
+        let record = format!("{separator}{name}\n");
         if let Some(file) = appending.as_mut()
-            && let Err(e) = std::io::Write::write_all(file, name.as_bytes())
-                .and_then(|()| std::io::Write::write_all(file, b"\n"))
-            && !self.append_failed.swap(true, Relaxed)
+            && let Err(e) = std::io::Write::write_all(file, record.as_bytes())
         {
-            tracing::warn!(
-                error = %e,
-                path = %self.file.display(),
-                "pipeline blobs: an entry is not added to the names' index"
-            );
+            // A short write followed by an error can leave another partial record.
+            *appending = None;
+            if !self.append_failed.swap(true, Relaxed) {
+                tracing::warn!(
+                    error = %e,
+                    path = %self.file.display(),
+                    "pipeline blobs: an entry is not added to the names' index"
+                );
+            }
         }
     }
 

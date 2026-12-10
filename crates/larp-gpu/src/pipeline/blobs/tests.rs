@@ -521,6 +521,29 @@ fn a_torn_or_foreign_line_in_the_blob_index_is_ignored() {
 }
 
 #[test]
+fn appending_after_a_torn_tail_keeps_the_next_names_on_reopen() {
+    const OLDER: &str = "11111111111111111111111111111111";
+    const NEXT: &str = "22222222222222222222222222222222";
+    const LAST: &str = "33333333333333333333333333333333";
+    for tail in [&OLDER[..7], OLDER] {
+        let scratch = Scratch::new();
+        let file = scratch.0.join(INDEX_FILE);
+        fs::write(&file, format!("{PSO}\n{tail}")).unwrap();
+        let index = BlobIndex::open(&scratch.0);
+        index.note(NEXT);
+        index.note(LAST);
+        drop(index);
+
+        // Query the index directly so a later metadata fallback cannot hide a lost record.
+        let reopened = BlobIndex::open(&scratch.0);
+        assert!(reopened.contains(PSO));
+        assert!(reopened.contains(NEXT), "first append lost after {tail:?}");
+        assert!(reopened.contains(LAST));
+        assert_eq!(reopened.contains(OLDER), tail == OLDER);
+    }
+}
+
+#[test]
 fn retained_cap_reads_megabytes_with_a_default() {
     assert_eq!(retained_cap(None), RETAINED_MB_DEFAULT << 20);
     assert_eq!(retained_cap(Some("not a number")), RETAINED_MB_DEFAULT << 20);
