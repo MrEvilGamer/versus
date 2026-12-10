@@ -1859,7 +1859,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (title_depth, title_vectors) = (depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
+        let color_res = input_resource(list, color);
+        let found = (color_res.map(ID3D12Resource::as_raw), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -1893,7 +1894,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 list,
                 render,
                 ctx.flags,
-                (!color.is_null()).then(|| unsafe { &*(color as *const ID3D12Resource) }),
+                color_res,
             )
         {
             let packed = guides.packed;

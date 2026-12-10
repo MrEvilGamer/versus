@@ -5,10 +5,12 @@
 //! - Normals + packed roughness (`RGBA16F`, `oct24` decoded + normalized, `1 - gloss`)
 //! - Optional hit distance (`R16F`, resampled from half-res reflection hit distance)
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
 
 use super::{Map, Normals, Roughness, Specular};
 use crate::barriers::{Texture, record_textures, srv_to_uav_around};
@@ -296,6 +298,8 @@ fn make_views(
     color: Option<&ID3D12Resource>,
     outputs: &[ID3D12Resource; 5],
 ) -> windows::core::Result<ID3D12DescriptorHeap> {
+    static TRACE: AtomicBool = AtomicBool::new(true);
+    let trace = TRACE.swap(false, Ordering::Relaxed);
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -304,21 +308,39 @@ fn make_views(
     };
     // SAFETY: creates a private shader-visible heap populated with live resources.
     unsafe {
+        if trace {
+            tracing::info!(device = ?device.as_raw(), "Ray Reconstruction: guide heap: CreateDescriptorHeap");
+        }
         let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             NumDescriptors: 11,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             ..Default::default()
         })?;
+        if trace {
+            tracing::info!(heap = ?heap.as_raw(), "Ray Reconstruction: guide heap: GetDescriptorHandleIncrementSize");
+        }
         let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        if trace {
+            tracing::info!(step, "Ray Reconstruction: guide heap: GetCPUDescriptorHandleForHeapStart");
+        }
         let start = heap.GetCPUDescriptorHandleForHeapStart();
         let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + i * step };
         for (i, input) in inputs.iter().enumerate() {
+            if trace {
+                tracing::info!(slot = i, format = view_format(input).0, "Ray Reconstruction: guide heap: CreateShaderResourceView input");
+            }
             device.CreateShaderResourceView(input.texture, Some(&srv(view_format(input))), at(i));
         }
         let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.GetDesc().Format);
+        if trace {
+            tracing::info!(slot = 4, format = hit_format.0, present = hit.is_some(), "Ray Reconstruction: guide heap: CreateShaderResourceView hit");
+        }
         device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
         let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
+        if trace {
+            tracing::info!(slot = 5, format = color_format.0, present = color.is_some(), "Ray Reconstruction: guide heap: CreateShaderResourceView colour");
+        }
         device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
         for (i, output) in outputs.iter().enumerate() {
             let format = match i {
@@ -331,7 +353,13 @@ fn make_views(
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
             };
+            if trace {
+                tracing::info!(slot = 6 + i, format = format.0, "Ray Reconstruction: guide heap: CreateUnorderedAccessView output");
+            }
             device.CreateUnorderedAccessView(output, None, Some(&desc), at(6 + i));
+        }
+        if trace {
+            tracing::info!("Ray Reconstruction: guide heap: ready");
         }
         Ok(heap)
     }
