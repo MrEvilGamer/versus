@@ -1127,8 +1127,6 @@ struct Feature {
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
-    /// Made for Ray Reconstruction (feature 13) rather than Super Resolution.
-    packed: bool,
     /// The dispatch of the last evaluation NGX accepted.
     last_evaluated: AtomicU64,
 }
@@ -1605,7 +1603,6 @@ fn make_feature(
         render,
         output,
         auto_exposure,
-        packed: packed.is_some(),
         last_evaluated: AtomicU64::new(0),
     })
 }
@@ -1900,11 +1897,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             )
         {
             let packed = guides.packed;
+            let converted = guides.converted;
             let (made, made_now) = ensure_feature(ngx, ctx, &ctx.rr_feature, list, request, Some(packed));
             made_here |= made_now;
             if let Some(f) = made {
                 let map = Map { params: f.params as *mut Params, layout: ngx.layout };
-                let reset = f.history.needs_reset(dispatch, reset);
+                let reset = f.history.needs_reset(dispatch, reset || crate::rr::switching(true));
                 set_eval_common(
                     &map, color, out, depth, vectors, exposure, jitter, scale, reset, render, pre_exposure, frame_ms,
                 );
@@ -1952,6 +1950,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 } else {
                     crate::rr::eval_failed(result);
                 }
+            } else {
+                if made_here || converted {
+                    state.after_foreign(list);
+                }
+                crate::rr::creation_failed();
             }
         }
         if !crate::rr::ready() && release_idle(&ctx.rr_feature) {
@@ -1974,7 +1977,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             );
                         }
                     }
-                    let reset = f.history.needs_reset(dispatch, reset);
+                    let reset = f.history.needs_reset(dispatch, reset || crate::rr::switching(false));
                     set_eval_common(
                         &map, color, out, depth, vectors, exposure, jitter, scale, reset, render, pre_exposure, frame_ms,
                     );
