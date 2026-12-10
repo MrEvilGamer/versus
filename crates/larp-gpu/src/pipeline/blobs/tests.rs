@@ -169,6 +169,24 @@ fn await_persistence(store: &Store, blob: &[u8]) {
     );
 }
 
+/// Waits until the writer has appended `name` to `dir`'s index (a fallback
+/// found it on disk and sent it to the writer), then returns the file.
+fn await_index(dir: &Path, name: &str) -> String {
+    let file = dir.join(INDEX_FILE);
+    let began = Instant::now();
+    loop {
+        let index = fs::read_to_string(&file).unwrap_or_default();
+        if index.lines().any(|line| line == name) {
+            return index;
+        }
+        assert!(
+            began.elapsed() < HANG_GUARD,
+            "the index still lacked {name} after {HANG_GUARD:?}: {index:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn resident_warmup_materializes_a_graphics_blob_that_default_warmup_skips() {
     use super::super::make::Pending;
@@ -484,7 +502,7 @@ fn the_blob_index_is_scanned_once_and_then_appended() {
     // call and added to the index.
     write(&dir, PSO, BLOB_A, false);
     assert!(store.on_disk(PSO));
-    let index = fs::read_to_string(dir.join(INDEX_FILE)).unwrap();
+    let index = await_index(&dir, PSO);
     assert!(index.lines().any(|line| line == PSO), "the entry is indexed: {index:?}");
     drop(store);
 
@@ -510,13 +528,21 @@ fn a_torn_or_foreign_line_in_the_blob_index_is_ignored() {
 
     let reopened = disk(&scratch.0, A);
     assert!(reopened.on_disk(PSO));
+    // Opening healed the file: only whole names, each with a newline.
+    let healed = fs::read_to_string(dir.join(INDEX_FILE)).unwrap();
+    assert!(healed.ends_with('\n'), "the index ends with a newline: {healed:?}");
+    assert!(
+        healed.lines().all(|line| line.len() == 32 && lower_hex(line.as_bytes())),
+        "foreign and torn lines are gone: {healed:?}"
+    );
+    assert!(healed.lines().any(|line| line == PSO));
 
     // A name the index lacks still falls back to the entry on disk, and is
     // added so that a later start does not ask for its metadata.
     let another = "fedcba9876543210fedcba9876543210";
     write(&dir, another, BLOB_B, false);
     assert!(reopened.on_disk(another));
-    let index = fs::read_to_string(dir.join(INDEX_FILE)).unwrap();
+    let index = await_index(&dir, another);
     assert!(index.lines().any(|line| line == another), "the fallback indexed it: {index:?}");
 }
 
@@ -530,8 +556,10 @@ fn appending_after_a_torn_tail_keeps_the_next_names_on_reopen() {
         let file = scratch.0.join(INDEX_FILE);
         fs::write(&file, format!("{PSO}\n{tail}")).unwrap();
         let index = BlobIndex::open(&scratch.0);
-        index.note(NEXT);
-        index.note(LAST);
+        for name in [NEXT, LAST] {
+            assert!(index.note(name));
+            index.append(name);
+        }
         drop(index);
 
         // Query the index directly so a later metadata fallback cannot hide a lost record.
@@ -541,6 +569,43 @@ fn appending_after_a_torn_tail_keeps_the_next_names_on_reopen() {
         assert!(reopened.contains(LAST));
         assert_eq!(reopened.contains(OLDER), tail == OLDER);
     }
+}
+
+#[test]
+fn the_index_is_written_one_whole_record_at_a_time() {
+    const FIRST: &str = "11111111111111111111111111111111";
+    const SECOND: &str = "22222222222222222222222222222222";
+    let scratch = Scratch::new();
+    let file = scratch.0.join(INDEX_FILE);
+    // A whole record without its newline: healed on open, kept as a name.
+    fs::write(&file, FIRST).unwrap();
+    let index = BlobIndex::open(&scratch.0);
+    let before = fs::metadata(&file).unwrap().len();
+    index.append(SECOND);
+    assert_eq!(
+        fs::metadata(&file).unwrap().len(),
+        before + RECORD as u64,
+        "one name is one {RECORD}-byte write"
+    );
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.ends_with('\n'), "the file ends with a whole record: {text:?}");
+    assert!(text.lines().all(|line| line.len() == 32 && lower_hex(line.as_bytes())));
+    drop(index);
+    let reopened = BlobIndex::open(&scratch.0);
+    assert!(reopened.contains(FIRST));
+    assert!(reopened.contains(SECOND));
+}
+
+#[test]
+fn a_written_entry_is_appended_to_the_index_by_the_writer() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let driver = Driver::default();
+    assert!(!driver.request(&store, BLOB_A, true));
+    await_persistence(&store, BLOB_A);
+    let dir = store.entries.clone().unwrap();
+    let index = fs::read_to_string(dir.join(INDEX_FILE)).unwrap();
+    assert!(index.lines().any(|line| line == PSO), "the writer indexed it: {index:?}");
 }
 
 #[test]

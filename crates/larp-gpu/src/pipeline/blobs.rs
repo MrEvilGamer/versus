@@ -23,7 +23,10 @@
 //!   them (`blobs-index-v1.txt`), so that a warm start passes over tens of
 //!   thousands of listed pipelines without a metadata call for each, which
 //!   an NTFS mount answered in 35 ms apiece. The first start after the
-//!   index was introduced reads the subfolders' names once and writes it.
+//!   index was introduced reads the subfolders' names once and writes it;
+//!   each new name is one whole line appended by the writer thread, and a
+//!   start that finds a cut-short or foreign line rewrites the file before
+//!   appending to it.
 //! - Entries are written once, by one writer thread below normal priority
 //!   fed by a channel, to a temporary name and renamed when complete: a
 //!   file under an entry's name is always whole. The one lock shared with
@@ -114,17 +117,26 @@ type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 /// introduced never hides an entry. A name the index has but whose file
 /// was deleted passes the warmup over; its first draw reads no blob and
 /// makes it then, as a missing one always has.
+///
+/// Each new name is one whole [`RECORD`] appended by the writer thread, and
+/// never through a handle held between records: [`BlobIndex::rewrite`]
+/// renames a new file over this one, which Windows refuses while another
+/// handle has the old file open.
 struct BlobIndex {
     file: PathBuf,
     names: Mutex<HashSet<String>>,
-    /// Held by the writer, which is the only thread that appends.
-    appending: Mutex<Option<std::fs::File>>,
+    /// Set by a failed append: no further append is tried this run, so a
+    /// short record is never written over. The names are still answered
+    /// from memory, and the next start heals the file.
     append_failed: AtomicBool,
 }
 
 /// The blob names beside an entries folder's two-hex-digit subfolders, one
 /// 32-hex-digit name a line.
 const INDEX_FILE: &str = "blobs-index-v1.txt";
+
+/// One record of [`INDEX_FILE`]: a name and its newline.
+const RECORD: usize = 33;
 
 /// Whether `bytes` are all lower-case hexadecimal, as a blob name's are.
 fn lower_hex(bytes: &[u8]) -> bool {
@@ -133,25 +145,40 @@ fn lower_hex(bytes: &[u8]) -> bool {
 
 impl BlobIndex {
     /// The index of `dir`, read from [`INDEX_FILE`] or, the first time,
-    /// built from the names of the subfolders already there.
+    /// built from the names of the subfolders already there. A file that
+    /// does not end with a newline, or holds a foreign, torn or repeated
+    /// line, is healed here, before anything appends to it.
     fn open(dir: &Path) -> BlobIndex {
         let began = Instant::now();
         let file = dir.join(INDEX_FILE);
         let mut names = HashSet::new();
+        let mut heal = false;
         let read = match std::fs::read(&file) {
             Ok(bytes) => {
+                let mut malformed = false;
                 for line in bytes.split(|&b| b == b'\n') {
+                    if line.is_empty() {
+                        continue;
+                    }
                     let line = line.strip_suffix(b"\r").unwrap_or(line);
-                    if line.len() == 32
+                    let valid = line.len() == 32
                         && lower_hex(line)
-                        && let Ok(name) = std::str::from_utf8(line)
-                    {
-                        names.insert(name.to_owned());
+                        && std::str::from_utf8(line).is_ok_and(|name| names.insert(name.to_owned()));
+                    if !valid {
+                        // Torn, foreign, CR-terminated, or a repeat.
+                        malformed = true;
                     }
                 }
+                // Every record ends with a newline: one cut short is
+                // healed before the next append, which is then one whole
+                // record. Anything in a file with no usable name is not
+                // the index we write and is replaced.
+                let unterminated = !bytes.is_empty() && !bytes.ends_with(b"\n");
+                let usable = !names.is_empty();
+                heal = if usable { malformed || unterminated } else { !bytes.is_empty() };
                 // An empty or unreadable-looking index is no index: scan
                 // rather than ask for every entry's metadata.
-                !names.is_empty()
+                usable
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => {
@@ -168,13 +195,8 @@ impl BlobIndex {
             scan_entries(dir, &mut names);
             scanned = names.len();
         }
-        let index = BlobIndex {
-            file,
-            names: Mutex::new(names),
-            appending: Mutex::new(None),
-            append_failed: AtomicBool::new(false),
-        };
-        if scanned > 0 {
+        let index = BlobIndex { file, names: Mutex::new(names), append_failed: AtomicBool::new(false) };
+        if scanned > 0 || heal {
             index.rewrite();
         }
         let count = index.names.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -191,64 +213,75 @@ impl BlobIndex {
         self.names.lock().unwrap_or_else(|e| e.into_inner()).contains(name)
     }
 
-    /// Adds `name` to the index and to [`INDEX_FILE`], if it is new. The
-    /// names' lock is not held over the file: a lookup by a worker waits
-    /// for no disk call.
-    fn note(&self, name: &str) {
-        if !self.names.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned()) {
+    /// Adds `name` to the names answered here, if it is new. Only a whole
+    /// 32 lower-case hex name is kept. The writer appends a new name to
+    /// [`INDEX_FILE`] ([`BlobIndex::append`]); a caller on another thread
+    /// leaves that to it.
+    fn note(&self, name: &str) -> bool {
+        if name.len() != 32 || !lower_hex(name.as_bytes()) {
+            return false;
+        }
+        self.names.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned())
+    }
+
+    /// Appends `name` to [`INDEX_FILE`] as one whole [`RECORD`] in one
+    /// write (the writer's thread). [`BlobIndex::open`] leaves the file
+    /// ending with a newline, so a record needs no separator. A failed
+    /// append stops the rest of this run's appends rather than writing
+    /// over its fragment; the names still answer from memory, and the
+    /// next start heals the file.
+    fn append(&self, name: &str) {
+        if name.len() != 32 || self.append_failed.load(Relaxed) {
             return;
         }
-        let mut appending = self.appending.lock().unwrap_or_else(|e| e.into_inner());
-        let opening = appending.is_none();
-        if opening {
-            match std::fs::OpenOptions::new().create(true).append(true).open(&self.file) {
-                Ok(file) => *appending = Some(file),
-                Err(e) => {
-                    if !self.append_failed.swap(true, Relaxed) {
-                        tracing::warn!(
-                            error = %e,
-                            path = %self.file.display(),
-                            "pipeline blobs: an entry is not added to the names' index"
-                        );
-                    }
-                    return;
-                }
-            }
-        }
-        // The previous writer may have stopped before its newline. Empty lines are ignored on read.
-        let separator = if opening { "\n" } else { "" };
-        let record = format!("{separator}{name}\n");
-        if let Some(file) = appending.as_mut()
-            && let Err(e) = std::io::Write::write_all(file, record.as_bytes())
+        let mut record = [0u8; RECORD];
+        record[..32].copy_from_slice(name.as_bytes());
+        record[32] = b'\n';
+        let appended = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.file)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, &record));
+        if let Err(e) = appended
+            && !self.append_failed.swap(true, Relaxed)
         {
-            // A short write followed by an error can leave another partial record.
-            *appending = None;
-            if !self.append_failed.swap(true, Relaxed) {
-                tracing::warn!(
-                    error = %e,
-                    path = %self.file.display(),
-                    "pipeline blobs: an entry is not added to the names' index"
-                );
-            }
+            tracing::warn!(
+                error = %e,
+                path = %self.file.display(),
+                "pipeline blobs: an entry is not added to the names' index"
+            );
         }
     }
 
-    /// Writes the whole index (the first start after it was introduced).
+    /// Writes the whole index, sorted (the first start after it was
+    /// introduced, or a heal): a unique temporary name beside it, synced,
+    /// then renamed over it.
     fn rewrite(&self) {
         let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
         let mut sorted: Vec<&String> = names.iter().collect();
         sorted.sort_unstable();
-        let mut text = String::with_capacity(sorted.len() * 33);
+        let mut text = String::with_capacity(sorted.len() * RECORD);
         for name in sorted {
             text.push_str(name);
             text.push('\n');
         }
-        let tmp = self.file.with_extension(format!("{}.tmp", std::process::id()));
+        static TEMPS: AtomicU64 = AtomicU64::new(0);
+        let stem = INDEX_FILE.strip_suffix(".txt").unwrap_or(INDEX_FILE);
+        let tmp = self.file.with_file_name(format!(
+            "{stem}.{}.{}.tmp",
+            std::process::id(),
+            TEMPS.fetch_add(1, Relaxed)
+        ));
         let written = self
             .file
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&tmp, text))
+            .and_then(|()| {
+                use std::io::Write;
+                let mut file = std::fs::File::create(&tmp)?;
+                file.write_all(text.as_bytes())?;
+                file.sync_data()
+            })
             .and_then(|()| std::fs::rename(&tmp, &self.file));
         if let Err(e) = written {
             let _ = std::fs::remove_file(&tmp);
@@ -306,6 +339,9 @@ fn scan_subfolders(subfolders: &[(String, PathBuf)], names: &mut HashSet<String>
     for (first, path) in subfolders {
         let Ok(entries) = std::fs::read_dir(path) else { continue };
         for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
             let Ok(rest) = entry.file_name().into_string() else { continue };
             if rest.len() == 30 && lower_hex(rest.as_bytes()) {
                 names.insert(format!("{first}{rest}"));
@@ -411,8 +447,12 @@ impl Store {
         }
         let present =
             std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64);
-        if present && let Some(known) = &self.known {
-            known.note(name);
+        if present
+            && let Some(known) = &self.known
+            && known.note(name)
+        {
+            // The writer appends it: a worker does not wait on the file.
+            send(Job::Index { known: known.clone(), name: name.to_owned() });
         }
         present
     }
@@ -804,8 +844,10 @@ fn read(store: &Store, name: &str) -> Found {
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
             if whole {
-                if let Some(known) = &store.known {
-                    known.note(name);
+                if let Some(known) = &store.known
+                    && known.note(name)
+                {
+                    send(Job::Index { known: known.clone(), name: name.to_owned() });
                 }
                 Found::Blob(Arc::from(&bytes[HEADER..]))
             } else {
@@ -1060,6 +1102,8 @@ enum Job {
     },
     /// The list of the title's creations, and the counts' line after it.
     Created,
+    /// A name the index already answers from memory, to append to its file.
+    Index { known: Arc<BlobIndex>, name: String },
 }
 
 /// Publishes the blob for this process and, when scoped, for later runs;
@@ -1121,10 +1165,12 @@ fn send(job: Job) -> bool {
             for job in jobs {
                 match job {
                     Job::Entry { dir, pending, known, name, blob, replace } => {
-                        if write(&dir, &name, &blob, replace)
+                        let stored = write(&dir, &name, &blob, replace);
+                        if stored
                             && let Some(known) = &known
+                            && known.note(&name)
                         {
-                            known.note(&name);
+                            known.append(&name);
                         }
                         forget(&pending, &name, &blob);
                     }
@@ -1132,6 +1178,7 @@ fn send(job: Job) -> bool {
                         save_created();
                         say("a save of the list");
                     }
+                    Job::Index { known, name } => known.append(&name),
                 }
             }
         });
