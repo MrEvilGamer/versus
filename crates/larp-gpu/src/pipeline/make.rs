@@ -1154,7 +1154,7 @@ const SKIP_NEW_WAIT: Duration = Duration::from_millis(4);
 /// to finish `p`: a budget of its own, not `LARP_PIPELINE_WAIT_MS`'s
 /// ([`wait_budgeted`]), so neither switch spends the other's.
 fn wait_skip_new(p: &Pending, frame: u64) {
-    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
     run_with_frame_budget(&SPENT, SKIP_NEW_WAIT, frame, |left| {
         until_made(p, left);
     });
