@@ -692,28 +692,44 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_in(store(), name, kind, create, cached_blob)
+    pipeline_in(store(), &[name], kind, create, cached_blob)
+}
+
+/// [`pipeline`] with every name the pipeline can be made under on a warm
+/// start: its own, plus the ones it may fall back to (a rectangle pipeline
+/// with a geometry stage falls back on the same one without it). The warm skip
+/// needs all of them on disk, or the pipeline is passed over while the variant
+/// it would fall back to was never written, and the title gets none for it.
+pub(crate) fn pipeline_variants(
+    names: &[&str],
+    kind: &str,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    pipeline_in(store(), names, kind, create, cached_blob)
 }
 
 fn pipeline_in<T>(
     store: Option<&Store>,
-    name: &str,
+    names: &[&str],
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
-    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
+    let Some(&primary) = names.first() else {
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+    };
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(primary.to_owned()));
+    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| names.iter().all(|name| store.on_disk(name))) {
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, primary)) {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
-                let _call = call("load", name);
+                let _call = call("load", primary);
                 create(Some(&blob))
             };
             match made {
@@ -762,7 +778,7 @@ fn pipeline_in<T>(
     };
     let created = Instant::now();
     let pso = {
-        let _call = call("make", name);
+        let _call = call("make", primary);
         create(None)?
     };
     let driver = created.elapsed();
@@ -783,7 +799,7 @@ fn pipeline_in<T>(
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
+        Ok(blob) if !blob.is_empty() => keep(store, primary, blob, replace),
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }

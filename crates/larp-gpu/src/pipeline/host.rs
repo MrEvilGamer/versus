@@ -1025,12 +1025,12 @@ impl HostPipeline {
             Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
             None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
         };
-        let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
+        let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, names: &[&str]| {
             if depth_bounds {
-                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
+                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), names[0]);
             }
-            super::blobs::pipeline(
-                name,
+            super::blobs::pipeline_variants(
+                names,
                 "graphics",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
@@ -1048,7 +1048,15 @@ impl HostPipeline {
                 if !with_gs {
                     desc.GS = D3D12_SHADER_BYTECODE::default();
                 }
-                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
+                let primary = name(rect_gs.as_ref().filter(|_| with_gs));
+                // A rectangle pipeline with a geometry stage is warmed past
+                // only when the stage-less one it falls back on is on disk too.
+                if rect_gs.is_some() {
+                    let fallback = name(None);
+                    make(&desc, &[&primary, &fallback])
+                } else {
+                    make(&desc, &[&primary])
+                }
             },
             super::blobs::passed_over,
             || {

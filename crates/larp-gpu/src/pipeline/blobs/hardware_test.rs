@@ -79,7 +79,7 @@ fn compute_pipeline(
     let attempts = RefCell::new(Vec::new());
     let pipeline = pipeline_in(
         store,
-        name,
+        &[name],
         "compute",
         |cached| {
             attempts.borrow_mut().push(cached.is_some());
