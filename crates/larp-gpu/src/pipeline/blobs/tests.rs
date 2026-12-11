@@ -89,7 +89,7 @@ impl Driver {
         let (result, skipped) = unless_on_disk(warmup, || {
             pipeline_in(
                 Some(store),
-                PSO,
+                &[PSO],
                 "graphics",
                 |cached| {
                     let mut calls = self.0.borrow_mut();
@@ -532,4 +532,70 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.request(&store, BLOB_A, false);
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
+}
+
+/// A rectangle pipeline is warmed past only when the variant it falls back on
+/// is on disk too: with only the geometry-stage variant cached, the stage-less
+/// one is made, and only then is the pair passed over at a warm start.
+#[test]
+fn a_warm_skip_needs_every_variant_on_disk() {
+    // The stage-less variant's own name: cached under another name, never
+    // written here on its own.
+    const FALLBACK: &str = "fedcba9876543210fedcba9876543210";
+
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let driver = Driver::default();
+
+    // Nothing on disk yet: the geometry-stage variant is made and stored.
+    driver.request(&store, BLOB_A, true);
+    await_persistence(&store, BLOB_A);
+
+    let made = std::cell::Cell::new(false);
+    let (result, passed) = unless_on_disk(true, || {
+        pipeline_in(
+            Some(&store),
+            &[PSO, FALLBACK],
+            "graphics",
+            |_| {
+                made.set(true);
+                Ok(Arc::<[u8]>::from(BLOB_B))
+            },
+            |pso| Ok(pso.clone()),
+        )
+    });
+    assert!(!passed, "passed over while the fallback variant was not on disk");
+    assert!(made.get(), "made without a blob of its own");
+    assert_eq!(&*result.unwrap(), BLOB_B);
+
+    // The fallback's blob on disk as well: the pair is passed over now.
+    let drain = |store: &Store| {
+        let began = Instant::now();
+        while !store.pending.lock().unwrap().is_empty() {
+            assert!(began.elapsed() < HANG_GUARD, "the writer hung");
+        }
+    };
+    let (result, passed) = unless_on_disk(true, || {
+        pipeline_in(
+            Some(&store),
+            &[FALLBACK],
+            "graphics",
+            |_| Ok(Arc::<[u8]>::from(BLOB_B)),
+            |pso| Ok(pso.clone()),
+        )
+    });
+    assert!(!passed, "the fallback variant was not on disk either");
+    assert_eq!(&*result.unwrap(), BLOB_B);
+    drain(&store);
+    let (result, passed) = unless_on_disk(true, || {
+        pipeline_in(
+            Some(&store),
+            &[PSO, FALLBACK],
+            "graphics",
+            |_| panic!("passed over, not made"),
+            |pso: &Arc<[u8]>| Ok(pso.clone()),
+        )
+    });
+    assert!(passed, "both variants are on disk");
+    assert_eq!(result.unwrap_err().code(), E_ABORT);
 }
