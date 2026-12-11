@@ -6,7 +6,7 @@
 
 This repository contains **zero** game files, Windows system DLLs, MSVC/Windows SDK redistributables, or GPU vendor binaries. You must supply your own:
 
-- **Game files**: your own Xbox Series title directory (for example, `game_scarlett_master.exe` and its archives).
+- **Game files**: your own Xbox Series title directory (for example, `title.exe` and its archives).
 - **Proton**: installed locally through Steam (`Proton - Experimental` recommended).
 - **Windows cross-compilation SDK**: downloaded locally at build time by `cargo-xwin` into your user cache (never committed to the repo).
 - **Native `d3dcompiler_47.dll`**: fetched locally into your Proton prefix at setup time via `winetricks` (`linux/setup.sh`). If winetricks installs the known 2013 version, setup upgrades its 64-bit DLL from Microsoft's Windows SDK because it cannot compile shader model 5.1.
@@ -66,7 +66,7 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 3. **Launch the title:**
 
    ```bash
-   ./linux/run.sh /path/to/game/game_scarlett_master.exe
+   ./linux/run.sh /path/to/game/title.exe
    ```
 
    Full output is written to `play.log` inside your data directory and streamed to the terminal (`--no-tail` disables streaming; `--dry-run` skips `--execute`).

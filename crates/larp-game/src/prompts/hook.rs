@@ -1060,7 +1060,7 @@ mod tests {
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[0]));
         // Other classes, and icons no copy exports, are looked up as asked.
         assert_eq!(redirected(b"platform_xbsx.input_icons.Main"), None);
-        assert_eq!(redirected(b"rockstar.input_icons.InputIconV2"), None);
+        assert_eq!(redirected(b"the publisher.input_icons.InputIconV2"), None);
         let all = exported.iter().fold(0, |all, &look| all | look);
         let missing = (0..u64::BITS).find(|&n| all & (1 << n) == 0).unwrap();
         assert_eq!(

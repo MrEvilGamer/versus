@@ -119,17 +119,17 @@ fi
 GAME_INPUT="${GAME_ARG:-${LARP_GAME_EXE:-}}"
 if [[ -z "$GAME_INPUT" ]]; then
   printf 'error: no game executable specified.\n' >&2
-  printf 'Pass /path/to/game_scarlett_master.exe or set LARP_GAME_EXE in ~/.config/larp/linux.env.\n' >&2
+  printf 'Pass /path/to/title.exe or set LARP_GAME_EXE in ~/.config/larp/linux.env.\n' >&2
   exit 1
 fi
 
 if [[ -d "$GAME_INPUT" ]]; then
-  if [[ -f "$GAME_INPUT/game_scarlett_master.exe" ]]; then
-    GAME_EXE="$GAME_INPUT/game_scarlett_master.exe"
-  elif [[ -f "$GAME_INPUT/game/game_scarlett_master.exe" ]]; then
-    GAME_EXE="$GAME_INPUT/game/game_scarlett_master.exe"
+  if [[ -f "$GAME_INPUT/title.exe" ]]; then
+    GAME_EXE="$GAME_INPUT/title.exe"
+  elif [[ -f "$GAME_INPUT/game/title.exe" ]]; then
+    GAME_EXE="$GAME_INPUT/game/title.exe"
   else
-    printf 'error: could not find game_scarlett_master.exe inside directory "%s".\n' "$GAME_INPUT" >&2
+    printf 'error: could not find title.exe inside directory "%s".\n' "$GAME_INPUT" >&2
     exit 1
   fi
 else
