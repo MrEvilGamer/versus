@@ -148,7 +148,7 @@ mkdir -p "$REL/linux" "$REL/bin" "$WORK/proton" "$WORK/game"
 cp "$LINUX_SRC/run.sh" "$LINUX_SRC/common.sh" "$REL/linux/"
 printf 'binary\n' > "$REL/bin/larp.exe"
 printf 'proton\n' > "$WORK/proton/proton"
-printf 'exe\n' > "$WORK/game/game_scarlett_master.exe"
+printf 'exe\n' > "$WORK/game/title.exe"
 # An initialized prefix, so that run.sh has nothing to warn about before the
 # game starts (the closed standard error case).
 mkdir -p "$WORK/home/larp/pfx/pfx"
