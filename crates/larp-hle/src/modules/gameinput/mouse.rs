@@ -113,6 +113,10 @@ static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
 /// `walk_scale` / `LARP_WALK_SCALE`: the left stick's length while the walk key is held.
 static WALK_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 const DEFAULT_WALK_SCALE: f32 = 0.4;
+/// `wheel_radial_panels` / `LARP_WHEEL_RADIAL_PANELS`: when enabled, scrolling
+/// the mouse wheel while the radial wheel is open steps panels (LB / RB)
+/// instead of sending D-pad Left / Right (#5304).
+static WHEEL_RADIAL_PANELS: AtomicBool = AtomicBool::new(false);
 /// Vehicle camera auto-center mode (`vehicle_auto_center` / `LARP_VEHICLE_AUTO_CENTER`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -415,7 +419,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "radio_wheel",
         aliases: &[],
         label: "Radio / vehicle menu (in vehicle)",
-        about: "While driving (keyboard_driving): D-pad Left, which is radio on foot and the indicator / vehicle menu at the wheel. Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        about: "While driving (keyboard_driving): D-pad Left, which is radio on foot and the indicator / vehicle menu at the wheel. Replaces that key's on-foot action in a vehicle, except while the weapon wheel key is held (Tab + Q switches its panel). Unbound by default.",
         default_text: "none",
     },
     ControlMeta {
@@ -1208,6 +1212,12 @@ fn store() -> &'static Mutex<LiveStore> {
             .get("flight_mouse")
             .map(|v| on_off(v))
             .unwrap_or_else(|| std::env::var("LARP_FLIGHT_MOUSE").is_ok_and(|v| on_off(v.trim())));
+        let wheel_radial_panels = custom
+            .get("wheel_radial_panels")
+            .map(|v| on_off(v))
+            .unwrap_or_else(|| {
+                std::env::var("LARP_WHEEL_RADIAL_PANELS").is_ok_and(|v| on_off(v.trim()))
+            });
         let drag_range = custom
             .get("stick_drag_range")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1216,6 +1226,7 @@ fn store() -> &'static Mutex<LiveStore> {
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
+        WHEEL_RADIAL_PANELS.store(wheel_radial_panels, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
@@ -3096,6 +3107,18 @@ fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
 }
 
+/// Shift / Ctrl (either side): the lean keys at the wheel.
+fn is_lean_key(vk: u8) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)
+}
+
+/// A key (or mouse button) bound to LB, the weapon / item wheel, is held.
+fn lb_key_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
+    cfg.buttons
+        .iter()
+        .any(|&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(keys, mb, vk))
+}
+
 fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
@@ -3105,18 +3128,25 @@ fn eval_buttons(
     direct_active: bool,
 ) -> u32 {
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
-    let in_vehicle = driving;
+    // While the weapon / item wheel key (LB, Tab) is held they keep their on-foot action
+    // there too: the wheel's "next panel" prompt is RB (Q), which the radio key would
+    // otherwise turn into D-pad Left, so Tab + Q could not switch panels on a bike or in a car.
+    let in_vehicle = driving && !lb_key_held(cfg, keys, mb);
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
     // enables/disables Auto Drive as prompted on screen.
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
-    let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
+    // In Cinematic Camera and the title's other non-gameplay vehicle cameras
+    // (body / mod shop menus) Shift / Ctrl keep their on-foot bindings too, so
+    // Classic PC Ctrl is B (back / exit) there (#3227, #3449; from #3247 by guhttps).
+    let lean_key = is_lean_key;
+    let lean_active = driving && !cinematic;
+    let handbrake_active = lean_active && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
         .iter()
         .filter(|&&(vk, _)| {
-            !(driving && lean_key(vk))
+            !(lean_active && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
                 && !(in_vehicle
@@ -3204,17 +3234,26 @@ fn apply_driving_overrides(
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
     // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
-    if cinematic {
-        *left_trigger = (*left_trigger).max(held_f32(keys, mb, &cfg.move_down));
-        *right_trigger = (*right_trigger).max(held_f32(keys, mb, &cfg.move_up));
-    } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(held_f32(keys, mb, &cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(held_f32(keys, mb, &cfg.move_up));
-        if !radial_wheel_active && (mb & MB_LEFT) != 0 {
-            *buttons |= RIGHT_SHOULDER;
+    // While the radial wheel is open, leave the on-foot LT / RT triggers
+    // (RMB / LMB) intact for cycling items inside a slot without letting W / S
+    // latch the triggers or LMB fire RB.
+    if !radial_wheel_active {
+        if cinematic {
+            *left_trigger = (*left_trigger).max(held_f32(keys, mb, &cfg.move_down));
+            *right_trigger = (*right_trigger).max(held_f32(keys, mb, &cfg.move_up));
+        } else {
+            *left_trigger = on(cfg.left_trigger_vk).max(held_f32(keys, mb, &cfg.move_down));
+            *right_trigger = on(cfg.right_trigger_vk).max(held_f32(keys, mb, &cfg.move_up));
+            if (mb & MB_LEFT) != 0 {
+                *buttons |= RIGHT_SHOULDER;
+            }
         }
     }
-    *left_y = on(0x10) - on(0x11);
+    // Lean only with the gameplay camera; in a non-gameplay one the move keys
+    // keep the left stick (menu up / down) and Shift / Ctrl their bindings.
+    if !cinematic {
+        *left_y = on(0x10) - on(0x11);
+    }
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -3448,6 +3487,19 @@ fn keyboard_right_stick(cfg: &Bindings, keys: &[KeyState], mb: u32, flying: bool
     )
 }
 
+/// Maps accumulated mouse-wheel notches to pad buttons: D-pad Left/Right by
+/// default, or LB/RB (`LEFT_SHOULDER`/`RIGHT_SHOULDER`) while the radial wheel
+/// is open when `wheel_radial_panels` / `LARP_WHEEL_RADIAL_PANELS` is enabled (#5304).
+fn wheel_scroll_buttons(wheel: i32, wheel_open: bool, radial_panels: bool) -> u32 {
+    if wheel > 0 {
+        if wheel_open && radial_panels { LEFT_SHOULDER } else { LEFT }
+    } else if wheel < 0 {
+        if wheel_open && radial_panels { RIGHT_SHOULDER } else { RIGHT }
+    } else {
+        0
+    }
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -3495,11 +3547,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
 
     let wheel = wheel_press();
-    if wheel > 0 {
-        buttons |= LEFT;
-    } else if wheel < 0 {
-        buttons |= RIGHT;
-    }
+    buttons |= wheel_scroll_buttons(wheel, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed));
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
@@ -3686,6 +3734,11 @@ pub(crate) fn isolate_store_for_test(tag: &str) -> StoreTestGuard {
         prev_profile: s.profile,
         temp_dir,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -3995,6 +4048,85 @@ mod tests {
         // On foot H does nothing; driving, H is headlights (X).
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+    }
+
+    /// 9soqko, 2026-12-09: on a bike, Tab opened the item wheel but Q (its
+    /// "next panel" RB prompt) did nothing, because Q was the radio key there.
+    #[test]
+    fn vehicle_keys_keep_their_on_foot_action_while_the_wheel_key_is_held() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        let tab_q = [ks(0x09), ks(b'Q')];
+        // At the wheel, Tab + Q is LB + RB (switch the wheel's panel), not LB + D-pad Left.
+        assert_eq!(eval_buttons(&b, &tab_q, 0, true, false, false), LEFT_SHOULDER | RIGHT_SHOULDER);
+        // Q alone at the wheel is still the radio / vehicle menu.
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
+        // On foot nothing changes.
+        assert_eq!(eval_buttons(&b, &tab_q, 0, false, false, false), LEFT_SHOULDER | RIGHT_SHOULDER);
+        // Tab + H at the wheel: H has no on-foot action, so no headlights (X) either.
+        assert_eq!(eval_buttons(&b, &[ks(0x09), ks(b'H')], 0, true, false, false), LEFT_SHOULDER);
+    }
+
+    /// #3227 / #3449: in a non-gameplay vehicle camera (Cinematic Camera, shop
+    /// menus) Classic PC Ctrl is B, Shift is L3, and the left stick is left alone.
+    /// From #3247 by guhttps.
+    #[test]
+    fn lean_keys_keep_their_bindings_in_non_gameplay_vehicle_cameras() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        for vk in [0xA2u8, 0xA3] {
+            let mut buttons = eval_buttons(&b, &[ks(vk)], 0, true, true, false);
+            assert_eq!(buttons, B);
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.25);
+            apply_driving_overrides(&b, &[ks(vk)], 0, false, true, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!(ly, 0.25, "no lean in a non-gameplay camera");
+            // With the gameplay camera Ctrl still only leans.
+            let mut buttons = eval_buttons(&b, &[ks(vk)], 0, true, false, false);
+            assert_eq!(buttons, 0);
+            apply_driving_overrides(&b, &[ks(vk)], 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!(ly, -1.0);
+        }
+        assert_eq!(eval_buttons(&b, &[ks(0xA0)], 0, true, true, false), LEFT_STICK);
+    }
+
+    /// The radial wheel guard covers the triggers only: with the gameplay
+    /// camera, Shift / Ctrl still lean while the wheel is open, and in a
+    /// non-gameplay camera they do not lean with it open either.
+    #[test]
+    fn the_radial_wheel_leaves_the_lean_to_the_camera() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        for (vk, lean) in [(0xA0u8, 1.0), (0xA2, -1.0)] {
+            let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.25);
+            apply_driving_overrides(
+                &b,
+                &[ks(vk)],
+                0,
+                true,
+                false,
+                &mut buttons,
+                &mut lt,
+                &mut rt,
+                &mut ly,
+            );
+            assert_eq!(
+                ly, lean,
+                "lean with the wheel open, gameplay camera ({vk:#x})"
+            );
+            let mut ly = 0.25;
+            apply_driving_overrides(
+                &b,
+                &[ks(vk)],
+                0,
+                true,
+                true,
+                &mut buttons,
+                &mut lt,
+                &mut rt,
+                &mut ly,
+            );
+            assert_eq!(
+                ly, 0.25,
+                "no lean with the wheel open, non-gameplay camera ({vk:#x})"
+            );
+        }
     }
 
     /// W / S drive only with keyboard_driving on (#2278); their help says so.
@@ -4523,6 +4655,65 @@ mod tests {
         let (mut cin_buttons, mut cin_lt, mut cin_rt, mut cin_ly) = (0u32, 1.0, 1.0, 0.0);
         apply_driving_overrides(&cfg, &[], MB_LEFT | MB_RIGHT, false, true, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
         assert_eq!((cin_buttons, cin_lt, cin_rt), (0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn driving_radial_wheel_keeps_mouse_triggers_without_ws_latching() {
+        let cfg = default_bindings();
+
+        // While driving with the radial wheel open, on-foot mouse triggers
+        // (RMB -> LT, LMB -> RT) stay intact for cycling items in a slot,
+        // and LMB must not fire RB.
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 1.0, 0.0, 0.0);
+        apply_driving_overrides(
+            &cfg,
+            &[],
+            MB_RIGHT,
+            true,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_eq!((buttons, lt, rt), (0, 1.0, 0.0));
+
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 1.0, 0.0);
+        apply_driving_overrides(
+            &cfg,
+            &[],
+            MB_LEFT,
+            true,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_eq!((buttons, lt, rt), (0, 0.0, 1.0));
+
+        // Holding W / S while the radial wheel is open must not latch RT / LT
+        // (which would otherwise block fresh LMB / RMB clicks or cycle items).
+        let ws = [ks(b'W'), ks(b'S')];
+        for cinematic in [false, true] {
+            let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
+            apply_driving_overrides(
+                &cfg,
+                &ws,
+                0,
+                true,
+                cinematic,
+                &mut buttons,
+                &mut lt,
+                &mut rt,
+                &mut ly,
+            );
+            assert_eq!(
+                (buttons, lt, rt),
+                (0, 0.0, 0.0),
+                "W/S must not drive LT/RT while radial wheel is open (cinematic={cinematic})"
+            );
+        }
     }
 
     #[test]
@@ -5946,5 +6137,21 @@ mod tests {
         discard_motion();
         assert!(!RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed));
         assert_eq!(*DRAG.lock().unwrap_or_else(|e| e.into_inner()), DragSticks::default());
+    }
+
+    #[test]
+    fn wheel_scroll_steps_radial_panels_when_enabled_and_wheel_open() {
+        // Default off: always D-pad Left / Right regardless of wheel_open.
+        assert_eq!(wheel_scroll_buttons(1, false, false), LEFT);
+        assert_eq!(wheel_scroll_buttons(-1, false, false), RIGHT);
+        assert_eq!(wheel_scroll_buttons(1, true, false), LEFT);
+        assert_eq!(wheel_scroll_buttons(-1, true, false), RIGHT);
+        assert_eq!(wheel_scroll_buttons(0, true, true), 0);
+
+        // Enabled: D-pad outside radial wheel, LB/RB while radial wheel is open.
+        assert_eq!(wheel_scroll_buttons(1, false, true), LEFT);
+        assert_eq!(wheel_scroll_buttons(-1, false, true), RIGHT);
+        assert_eq!(wheel_scroll_buttons(1, true, true), LEFT_SHOULDER);
+        assert_eq!(wheel_scroll_buttons(-1, true, true), RIGHT_SHOULDER);
     }
 }

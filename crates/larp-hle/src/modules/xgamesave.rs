@@ -538,6 +538,8 @@ impl Update {
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
+        // A game save committed: the weather fix counts them (`crate::weather`).
+        crate::weather::saved(&self.name);
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
@@ -1336,7 +1338,15 @@ mod crash_tests {
         for i in 0..1023 {
             std::fs::hard_link(&old_b, links.join(i.to_string())).expect(NTFS);
         }
-        let full = std::fs::hard_link(&old_b, links.join("full")).expect_err(NTFS);
+        // Under Wine the temp folder is on a Linux file system, which allows far
+        // more links to a file. The blob never runs out of links there, so the
+        // copy cannot be reached.
+        let Err(full) = std::fs::hard_link(&old_b, links.join("full")) else {
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&links);
+            eprintln!("skipped: the temp folder allows more than 1024 links to a file");
+            return;
+        };
         assert_eq!(full.kind(), std::io::ErrorKind::TooManyLinks, "{NTFS}");
 
         assert_eq!(update(&root, "two", &[("a", Some("new a"))]), S_OK);

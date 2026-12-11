@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod fgtools;
 mod header;
 mod heap_events;
 mod hooks;
@@ -18,6 +19,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod recommend;
 mod run;
 mod shader;
 mod startup_report;
@@ -168,6 +170,16 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Show the settings that work best on this PC (card, memory, processor,
+    /// display) beside what is set now, each with its reason. Changes nothing
+    /// unless `--apply` is given.
+    Recommend {
+        /// The title's executable or folder (default: `LARP_GAME_DIR`).
+        exe: Option<PathBuf>,
+        /// Write the recommended lines to `settings.ini` and the menu's file.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
     /// Report startup timings from the latest play.log without starting the game.
@@ -277,6 +289,14 @@ fn main() -> Result<()> {
             // be in place by then, or a patch gated on that name stays off.
             #[cfg(windows)]
             let own = nvprofile::own_path();
+            #[cfg(windows)]
+            let own_exe = own
+                .as_ref()
+                .ok()
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::current_exe().ok());
+            #[cfg(not(windows))]
+            let own_exe: Option<std::path::PathBuf> = None;
             let host = execute.then(host_name::apply);
             #[cfg(windows)]
             let read = nvprofile::startup_heap(own);
@@ -287,7 +307,10 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
+                advisor::check(
+                    read.and_then(|(mb, same_profile)| same_profile.then_some(mb)),
+                    own_exe.as_deref(),
+                );
                 mods::load_all(host);
             }
             run::run(
@@ -300,6 +323,14 @@ fn main() -> Result<()> {
                 card_budget,
                 &title_args,
             )
+        }
+        Command::Recommend { exe, apply } => {
+            #[cfg(windows)]
+            // The effective profile of this larp.exe by its full path, as at start (#4313).
+            let heap = nvprofile::startup_heap(nvprofile::own_path()).map(|(mb, _)| mb);
+            #[cfg(not(windows))]
+            let heap = None;
+            recommend::run(exe.as_deref(), apply, heap)
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
