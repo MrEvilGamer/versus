@@ -1185,10 +1185,11 @@ struct Context {
     rr_feature: Mutex<Option<Arc<Feature>>>,
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
-    /// What the last feature that could not be made was asked for (render
-    /// and output size, auto exposure): not tried again as long as the
-    /// title asks the same.
-    refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    /// What each feature that could not be made was asked for (render and
+    /// output size, auto exposure): not tried again as long as the title
+    /// asks the same, and kept apart per feature so a refusal of one leaves
+    /// the other to be made.
+    refused: Mutex<Refusals>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
 }
@@ -1319,7 +1320,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::new(None),
         rr_feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
-        refused: Mutex::new(None),
+        refused: Mutex::new(Refusals::default()),
         fsr,
     };
     tracing::info!(
@@ -1666,6 +1667,64 @@ struct FeatureRequest {
     auto_exposure: bool,
 }
 
+/// Which feature a creation attempt was for. The two are made and released
+/// apart, so one failing says nothing about the other.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FeatureKind {
+    SuperResolution,
+    RayReconstruction,
+}
+
+/// What a feature that could not be made was asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Refusal {
+    render: [u32; 2],
+    output: [u32; 2],
+    auto_exposure: bool,
+}
+
+impl Refusal {
+    fn of(request: FeatureRequest) -> Self {
+        Self { render: request.render, output: request.output, auto_exposure: request.auto_exposure }
+    }
+
+    fn matches(self, request: FeatureRequest) -> bool {
+        self.render == request.render
+            && self.output == request.output
+            && self.auto_exposure == request.auto_exposure
+    }
+}
+
+/// The last refusal of each feature, kept apart: a Ray Reconstruction
+/// creation that fails must not stop Super Resolution from being made for
+/// the same sizes, and the other way round.
+#[derive(Default)]
+struct Refusals {
+    super_resolution: Option<Refusal>,
+    ray_reconstruction: Option<Refusal>,
+}
+
+impl Refusals {
+    fn get(&self, kind: FeatureKind) -> Option<Refusal> {
+        match kind {
+            FeatureKind::SuperResolution => self.super_resolution,
+            FeatureKind::RayReconstruction => self.ray_reconstruction,
+        }
+    }
+
+    fn set(&mut self, kind: FeatureKind, refusal: Option<Refusal>) {
+        match kind {
+            FeatureKind::SuperResolution => self.super_resolution = refusal,
+            FeatureKind::RayReconstruction => self.ray_reconstruction = refusal,
+        }
+    }
+
+    /// Whether `kind` asked for `request` was refused already.
+    fn blocks(&self, kind: FeatureKind, request: FeatureRequest) -> bool {
+        self.get(kind).is_some_and(|refusal| refusal.matches(request))
+    }
+}
+
 /// The feature in `slot` if it fits `request`, else one made now on `list`.
 /// The second value says whether a creation was attempted here (its state is
 /// NGX's from then on, failed or not).
@@ -1676,6 +1735,7 @@ fn ensure_feature(
     list: &crate::host::HostList,
     request: FeatureRequest,
     packed: Option<bool>,
+    kind: FeatureKind,
 ) -> (Option<Arc<Feature>>, bool) {
     let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
     let fits = slot.as_ref().is_some_and(|f| {
@@ -1688,8 +1748,7 @@ fn ensure_feature(
         return (slot.clone(), false);
     }
     let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
-    let asked = (request.render, request.output, request.auto_exposure);
-    if *refused == Some(asked) {
+    if refused.blocks(kind, request) {
         return (None, false);
     }
     crate::cardzones::own(list, CARD_UPSCALING);
@@ -1697,7 +1756,7 @@ fn ensure_feature(
         let _held = lock();
         make_feature(ngx, ctx, list.list.as_raw(), request.render, request.output, request.auto_exposure, packed)
     };
-    *refused = made.is_none().then_some(asked);
+    refused.set(kind, made.is_none().then(|| Refusal::of(request)));
     let feature = made.map(Arc::new);
     let old = std::mem::replace(&mut *slot, feature.clone());
     drop(old);
@@ -1922,7 +1981,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         {
             let packed = guides.packed;
             let converted = guides.converted;
-            let (made, made_now) = ensure_feature(ngx, ctx, &ctx.rr_feature, list, request, Some(packed));
+            let (made, made_now) =
+                ensure_feature(ngx, ctx, &ctx.rr_feature, list, request, Some(packed), FeatureKind::RayReconstruction);
             made_here |= made_now;
             if let Some(f) = made {
                 let map = Map { params: f.params as *mut Params, layout: ngx.layout };
@@ -1982,7 +2042,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             state.after_foreign(list);
         }
         if feature.is_none() {
-            let (made, made_now) = ensure_feature(ngx, ctx, &ctx.feature, list, request, None);
+            let (made, made_now) =
+                ensure_feature(ngx, ctx, &ctx.feature, list, request, None, FeatureKind::SuperResolution);
             made_here |= made_now;
             if let Some(f) = made {
                 let map = Map { params: f.params as *mut Params, layout: ngx.layout };
@@ -2081,7 +2142,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, guide_bindings, parse_negate_jitter, parse_preset};
+    use super::{
+        FeatureKind, FeatureRequest, History, Refusal, Refusals, guide_bindings, parse_negate_jitter, parse_preset,
+    };
     use std::ffi::c_void;
 
     const NGX_SUCCESS: u32 = 1;
@@ -2206,6 +2269,43 @@ mod tests {
         assert!(history.skipped(3));
         history.evaluated(3, NGX_FAIL);
         assert!(!history.skipped(4));
+    }
+
+    /// The sizes a frame asks a feature for, the same for both features.
+    fn request() -> FeatureRequest {
+        FeatureRequest { render: [1920, 1080], output: [2560, 1440], auto_exposure: false }
+    }
+
+    #[test]
+    fn a_failed_ray_reconstruction_leaves_super_resolution_to_be_made() {
+        let request = request();
+        let mut refused = Refusals::default();
+        // Ray Reconstruction is asked for and its creation fails.
+        assert!(!refused.blocks(FeatureKind::RayReconstruction, request));
+        refused.set(FeatureKind::RayReconstruction, Some(Refusal::of(request)));
+        // The same frame falls back to Super Resolution at the same sizes: it tries.
+        assert!(!refused.blocks(FeatureKind::SuperResolution, request));
+        // And Ray Reconstruction is not asked for again while the title asks the same.
+        assert!(refused.blocks(FeatureKind::RayReconstruction, request));
+    }
+
+    #[test]
+    fn a_failed_super_resolution_leaves_ray_reconstruction_to_be_made() {
+        let request = request();
+        let mut refused = Refusals::default();
+        refused.set(FeatureKind::SuperResolution, Some(Refusal::of(request)));
+        assert!(!refused.blocks(FeatureKind::RayReconstruction, request));
+        assert!(refused.blocks(FeatureKind::SuperResolution, request));
+    }
+
+    #[test]
+    fn a_refusal_is_forgotten_when_the_sizes_change() {
+        let mut refused = Refusals::default();
+        refused.set(FeatureKind::RayReconstruction, Some(Refusal::of(request())));
+        let larger = FeatureRequest { output: [3840, 2160], ..request() };
+        assert!(!refused.blocks(FeatureKind::RayReconstruction, larger));
+        let exposed = FeatureRequest { auto_exposure: true, ..request() };
+        assert!(!refused.blocks(FeatureKind::RayReconstruction, exposed));
     }
 
     #[test]
